@@ -56,6 +56,18 @@ impl<'object_scope, 'env_scope, R: Reference + AsRef<JObject<'object_scope>>> Bu
         Ok(self)
     }
 
+    /// The weakest signal (dBm) a device is found at, and below which it's
+    /// lost. API 37.
+    pub fn set_rssi_threshold(self, env: &mut Env<'env_scope>, dbm: i32) -> anyhow::Result<Self> {
+        env.call_method(
+            &self.0,
+            jni_str!("setRssiThreshold"),
+            jni_sig!("(I)Landroid/bluetooth/le/ScanSettings$Builder;"),
+            &[JValue::Int(dbm)],
+        )?;
+        Ok(self)
+    }
+
     pub fn build(
         self,
         env: &mut Env<'env_scope>,

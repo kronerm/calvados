@@ -18,6 +18,7 @@ use crate::jni::android::bluetooth::le::scan_filter::ScanFilter;
 use crate::jni::android::bluetooth::le::scan_result::ScanResult;
 use crate::jni::android::bluetooth::le::scan_settings::{CallbackType, ScanMode, ScanSettings};
 use crate::jni::android::content::intent::Intent;
+use crate::jni::android::os::build;
 use crate::jni::java::util::list::List;
 use crate::jni::{app_context, with_env};
 use crate::proto::MacAddress;
@@ -31,6 +32,16 @@ const KEY_LOCAL_MAC: &str = "local_bt_mac";
 const EXTRA_LIST_SCAN_RESULT: &str = "android.bluetooth.le.extra.LIST_SCAN_RESULT";
 
 const NEARBY_REQUEST_CODE: i32 = 0x0B1E;
+
+/// The weakest signal the presence scan finds pods at. The controller
+/// tracks only a few advertisers per filter (5 on a Pixel 9), and others'
+/// AirPods around, most of them far, took every slot: ours then went
+/// unreported until one was lost. Ours were found at -77 dBm or better when
+/// they came out.
+const NEARBY_RSSI: i32 = -80;
+
+/// `ScanSettings.Builder.setRssiThreshold` exists from Android 17.
+const RSSI_THRESHOLD_API: i32 = 37;
 
 /// A remembered setting (preferences), on until first turned off.
 pub(crate) fn load_setting(setting: Setting) -> bool {
@@ -116,8 +127,12 @@ pub(crate) fn set_presence_scan(enabled: bool) -> anyhow::Result<()> {
         let filters = List::singleton(env, filter.as_obj())?;
         let settings = ScanSettings::builder(env)?
             .set_scan_mode(env, ScanMode::Balanced)?
-            .set_callback_type(env, CallbackType::FIRST_MATCH)?
-            .build(env)?;
+            .set_callback_type(env, CallbackType::FIRST_MATCH)?;
+        let settings = match build::sdk_int(env)? >= RSSI_THRESHOLD_API {
+            true => settings.set_rssi_threshold(env, NEARBY_RSSI)?,
+            false => settings,
+        }
+        .build(env)?;
         match scanner.start_scan(env, &filters, &settings, &callback)? {
             0 => Ok(()),
             code => anyhow::bail!("startScan failed ({code})"),

@@ -373,7 +373,18 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   connect. The scan permission is `neverForLocation`. Android builds
   first-match results from the controller's tracking event (vendor 0xFF,
   subevent 0x56) without the advertisement's data, so the phone gets no
-  case level from it. Don't add a batched scan of every in-case match: one
+  case level from it. The controller tracks few advertisers per filter
+  (a Pixel 9: 20 in all, Android asks a quarter, 5; lost 10 s after the
+  last match), and a found one is reported only while a slot is free:
+  with five strangers' AirPods tracked, ours went unreported for up to
+  minutes (Nov 18-19, from the phone's HCI log: every late connect had
+  all 5 taken; it matters when the laptop got the pods first, since they
+  then don't page the phone). So on Android 17 the scan sets
+  `setRssiThreshold` (API 37; the controller's found and lost threshold)
+  to `NEARBY_RSSI`, -80 dBm: strangers' are mostly weaker (median -93),
+  ours came out at -77 or better; replayed over 3 days it leaves the
+  table full 0.4 % of the time, from 16 %. Older Androids keep the
+  crowding. Don't add a batched scan of every in-case match: one
   (Oct 8-18) got every worn AirPods nearby and woke the phone every ~5.5 s
   (and a `PendingIntent` scan outlives the app: stop it by request code).
 - `intents.rs` — action names, intents to the service, and `parse`, which
@@ -946,6 +957,10 @@ README's credits when work from elsewhere is used.
   the pause lands first, a debounce would make sure); and the phone's
   playback once started again 3 s after its pause key while the desktop
   app still mirrored it (the user's tap or Device Connect's sync, unknown).
+- Untested on the phone: the presence scan's RSSI threshold (Nov 19; see
+  `bluetooth.rs`). To check: `dumpsys bluetooth_manager` shows the scan's
+  RSSI column as -80, and the phone connects within seconds when the
+  laptop takes the pods first in a busy place.
 - Not built, researched in docs/features.md: Loud Sound Reduction and
   transparency customization (ATT on PSM 0x1F; both likely persist on the
   pods as user settings, the user hasn't decided), head tracking (the
