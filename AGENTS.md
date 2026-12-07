@@ -383,8 +383,11 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   `setRssiThreshold` (API 37; the controller's found and lost threshold)
   to `NEARBY_RSSI`, -80 dBm: strangers' are mostly weaker (median -93),
   ours came out at -77 or better; replayed over 3 days it leaves the
-  table full 0.4 % of the time, from 16 %. Older Androids keep the
-  crowding. Don't add a batched scan of every in-case match: one
+  table full 0.4 % of the time, from 16 %. Measured since (Nov 23 - Dec 7,
+  the phone's HCI log): full 2 % of the time, and when the laptop had the
+  pods first the phone followed within 8 s 52 times of 54 (once 50 s
+  behind a full table, once 17 s with Android paging 11 s after the
+  request). Older Androids keep the crowding. Don't add a batched scan of every in-case match: one
   (Oct 8-18) got every worn AirPods nearby and woke the phone every ~5.5 s
   (and a `PendingIntent` scan outlives the app: stop it by request code).
 - `intents.rs` — action names, intents to the service, and `parse`, which
@@ -863,6 +866,16 @@ hook had started it 3 ms after the claim); why the clock didn't anchor is
 open. Earlier reboots' logs are overwritten, so whether they were the same
 is unproven; the stream check's restart right at a take fits.
 
+On 9B47 once in 2.5 weeks (Nov 21, 19:53 UTC): the laptop was the media
+source, the phone took for a call, and the pods went silent at the
+takeover and were back 26 s later. The log the phone fetched says
+`Spicy_LogAbort 0xE67C49` (exception 0x20, the first core's), not the
+assertion above; the address isn't looked up yet. None Nov 24 - Dec 7
+(the pods' uptime in `ConnectionHistory` runs on through every drop the
+laptop saw; those were the laptop out of range). Neither host got a
+crash log announcement in that time, so on 9B47 they don't come every
+session as on 9A348; when they do is open.
+
 Rapid takeovers (a laptop take within ~6 s of a phone take) occasionally
 reboot the pods mid-switch: after they pause the old host, before they
 suspend its stream; nothing in AACP warns first. Not prevented, recovered
@@ -909,6 +922,14 @@ from:
   hence `Decoder`. Variable-length frames complete only when the next frame's
   magic arrives.
 - Linux uses `SOCK_SEQPACKET`; a read may still contain several frames.
+  bluer's `connect` can return before the channel is connected (the
+  socket polls writable before `connect`, and tokio keeps that), so
+  `bluez::wait_l2cap_established` waits until `L2CAP_CONNINFO` answers:
+  the kernel gives `ENOTCONN` there, as on a send, until `BT_CONNECTED`.
+  Waiting only for the peer's channel id (set at the connection response,
+  before configuration) let the handshake go out too early on about a
+  quarter of fresh links: `Transport endpoint is not connected`, and 3 s
+  lost to the next attach (38 of 145 sessions, Nov 19 - Dec 7).
 - Both platforms advertise Apple's Device ID (vendor `0x004C`); the AirPods
   only allow multipoint handoff to Apple hosts. Linux sets it in BlueZ's
   config; Android needs the LSPosed hook.
@@ -948,7 +969,7 @@ README's credits when work from elsewhere is used.
   module is private, so unused wrappers show up as dead-code warnings:
   remove them (git has them if needed again).
 
-## Open work (Nov 15)
+## Open work (Dec 7)
 
 - The remote-control player fix (`mpris.rs`) held on both devices (Nov
   15-16: mpv, Metrolist playing here and mirroring, a browser). Left: an
@@ -957,10 +978,9 @@ README's credits when work from elsewhere is used.
   the pause lands first, a debounce would make sure); and the phone's
   playback once started again 3 s after its pause key while the desktop
   app still mirrored it (the user's tap or Device Connect's sync, unknown).
-- Untested on the phone: the presence scan's RSSI threshold (Nov 19; see
-  `bluetooth.rs`). To check: `dumpsys bluetooth_manager` shows the scan's
-  RSSI column as -80, and the phone connects within seconds when the
-  laptop takes the pods first in a busy place.
+- Untested: the Linux wait for the AACP channel (Dec 7; see the transport
+  notes). To check: no `Transport endpoint is not connected` right after
+  `AirPods connected … link=Fresh` in the journal.
 - Not built, researched in docs/features.md: Loud Sound Reduction and
   transparency customization (ATT on PSM 0x1F; both likely persist on the
   pods as user settings, the user hasn't decided), head tracking (the

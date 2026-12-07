@@ -8,7 +8,7 @@ use futures_util::StreamExt as _;
 
 use crate::CONNECT_TIMEOUT;
 
-const L2CAP_ESTABLISH_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const L2CAP_ESTABLISH_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const A2DP_SINK_UUID: Uuid = Uuid::from_u128(0x0000110b_0000_1000_8000_00805f9b34fb);
 
 const BLUEZ_CONFIG: &str = "/etc/bluetooth/main.conf";
@@ -74,17 +74,24 @@ pub enum Link {
     Existing,
 }
 
-/// Wait until the kernel assigns the channel ID.
+/// Wait until the channel is connected. bluer's `connect` can return while
+/// it's still being set up: the socket polls writable before `connect` is
+/// called, and tokio remembers that. A send then fails with `ENOTCONN`, as
+/// `L2CAP_CONNINFO` does until the kernel has the channel connected; a
+/// channel that failed has no peer address either.
 pub async fn wait_l2cap_established(stream: &bluer::l2cap::SeqPacket) -> anyhow::Result<()> {
     const ENOTCONN: i32 = 107;
+    let pending = |e: &std::io::Error| e.raw_os_error() == Some(ENOTCONN);
     let start = std::time::Instant::now();
     loop {
+        match stream.as_ref().conn_info() {
+            Ok(_) => return Ok(()),
+            Err(e) if pending(&e) => {}
+            Err(e) => anyhow::bail!("L2CAP connection info: {e}"),
+        }
         match stream.peer_addr() {
-            Ok(peer) if peer.cid != 0 => return Ok(()),
             Ok(_) => {}
-            Err(e) if e.raw_os_error() == Some(ENOTCONN) => {
-                anyhow::bail!("peer disconnected during L2CAP setup")
-            }
+            Err(e) if pending(&e) => anyhow::bail!("peer disconnected during L2CAP setup"),
             Err(e) => anyhow::bail!("peer_addr failed during setup: {e}"),
         }
         anyhow::ensure!(
