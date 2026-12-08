@@ -978,6 +978,21 @@ README's credits when work from elsewhere is used.
   the pause lands first, a debounce would make sure); and the phone's
   playback once started again 3 s after its pause key while the desktop
   app still mirrored it (the user's tap or Device Connect's sync, unknown).
+- The stem after a fresh connect (Nov 24 - Dec 7, the laptop's `hci:
+  avrcp` lines and the phone's HCI log). The pods send its PLAY to the
+  host that connected first: 25 times the laptop got one 2-8 s after
+  connecting, with nothing to play, and in 18 of those the phone got a
+  PLAY 3-10 s later, started and took the audio. Whether that second PLAY
+  is the pods' own or a second press is open; the user likes the phone
+  taking over this way, so the ownership at connect stays as it is.
+  Once (Dec 4, 14:44 UTC; perhaps Nov 29, 15:01) the phone's start was
+  followed by the pods' own PAUSE 3.0 s later and PLAY 1.5 s after that,
+  heard as playback stopping and resuming by itself: the 3 s of the
+  stream-sync timer (see the pod reboots), on 9B47 without a reboot. The
+  phone had sent its AVDTP START just before the claim and got the accept
+  0.6 s later, while the laptop turned its profile off. Why the audio
+  didn't lock in that time is open; to look at the next one, note when it
+  happens (the phone's HCI log keeps AVRCP, not A2DP's payloads).
 - Untested: the Linux wait for the AACP channel (Dec 7; see the transport
   notes). To check: no `Transport endpoint is not connected` right after
   `AirPods connected … link=Fresh` in the journal.
