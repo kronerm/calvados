@@ -1685,6 +1685,11 @@ impl Engine {
             }) => {
                 let received = Received::parse(message);
                 match received {
+                    Some(Received::VersionResponse { status, version })
+                        if downstream == uarp::CASE =>
+                    {
+                        tracing::info!(status, version, "UARP: case protocol discovery reply");
+                    }
                     Some(Received::RunningVersion(exact)) if downstream == uarp::CASE => {
                         tracing::info!(%exact, "UARP: the case's firmware");
                     }

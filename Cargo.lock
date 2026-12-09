@@ -1361,6 +1361,7 @@ dependencies = [
  "num_enum",
  "sha2 0.10.9",
  "tracing",
+ "zip",
 ]
 
 [[package]]

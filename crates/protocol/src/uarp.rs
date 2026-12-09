@@ -5,6 +5,8 @@
 //! (0x0A) here, by design: the case applies a staged image once the lid
 //! closes.
 
+pub mod case_relay;
+
 use nom::IResult;
 use nom::Parser as _;
 
@@ -53,6 +55,7 @@ enum Sent {
 #[derive(Debug, Clone, Copy, num_enum::TryFromPrimitive)]
 #[repr(u16)]
 enum ReceivedType {
+    VersionResponse = 0x02,
     InformationResponse = 0x04,
     DataRequest = 0x06,
     Processing = 0x09,
@@ -203,6 +206,8 @@ pub(crate) fn parse_frame(body: &[u8]) -> IResult<&[u8], Vec<u8>> {
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub enum Received<'a> {
+    /// A discovery reply from this endpoint; the version is meaningful on success.
+    VersionResponse { status: u16, version: u16 },
     /// The offer acknowledged (every field echoed).
     OfferAck { asset: u16 },
     /// Asset Data Request: serve `length` bytes at `offset`.
@@ -220,7 +225,7 @@ pub enum Received<'a> {
     Relayed { downstream: u16, message: &'a [u8] },
     /// The answer to [`running_version_query`].
     RunningVersion(ExactVersion),
-    /// Sync, version discovery's answer, a rescind's ack, another
+    /// Sync, a rescind's ack, another
     /// information response, or a type nobody here needs.
     Other { kind: u16 },
 }
@@ -287,6 +292,10 @@ impl<'a> Received<'a> {
             return Some(Self::Other { kind });
         };
         Some(match known {
+            ReceivedType::VersionResponse => Self::VersionResponse {
+                status: be16(0)?,
+                version: be16(2)?,
+            },
             ReceivedType::AssetAvailableAck => Self::OfferAck { asset: be16(6)? },
             ReceivedType::DataRequest => Self::DataRequest {
                 asset: be16(0)?,
@@ -436,7 +445,10 @@ mod tests {
         );
         assert_eq!(
             parse("00020004000100000004"),
-            Some(Received::Other { kind: 2 })
+            Some(Received::VersionResponse {
+                status: 0,
+                version: 4
+            })
         );
         // The ack echoes the offer: the asset id after tag and flags.
         let ack = Message::Offer {
