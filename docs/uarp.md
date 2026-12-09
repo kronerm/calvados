@@ -77,6 +77,20 @@ case: [sibling-and-case.md](sibling-and-case.md), [case.md](case.md).
   at 12:10: the next session's query read 9.1.47 (0x1D
   `91.3431046004000000.29`), `Done`.
 
+### AirPods Pro 3 on Linux
+
+On an A3063 primary running 8B34, both GATT and AACP returned UARP
+protocol 5 and running version `8.1.34.0` (information tag 5). With both
+buds in the open, USB-powered case and Linux as the only connected host,
+the A3064 9B47 package went from the first data request to `Staged` in
+6 min 10 s over AACP.
+
+The A3064 catalog lists the firmware as `91.3431000029700000.0`. Its
+build label `9B47` supplies the release number; the SuperBinary header
+confirms `9.1.47`. Apple's A3122 case archive also says 9B47 and contains
+a different SuperBinary. Both manifests name `AirPods3,4`, so the build
+label and product type alone cannot distinguish the two downloads.
+
 ## Calvados (controller side)
 
 `protocol::{uarp, superbinary, update}` and the engine (AGENTS.md has the
@@ -89,8 +103,10 @@ details). Only over AACP 0x4F, and only once the session has settled and
   is asked, cut to 989 bytes; unknown asset or offset past the end: status
   0x11), rescind (asset 1), acks 0x0F and 0x18, and the relay 0x1B to the
   case (downstream 1). **Never 0x0A (apply), never a solicitation.**
-- The package is checked first as the pods check it (header, ranges,
-  `FTAB`'s SHA-256; §4).
+- Before extraction, the host checks the full ZIP against the catalog's
+  SHA-256 when provided. It then checks the SuperBinary version, header,
+  ranges and `FTAB` digest (§4). Build labels can be shared by different
+  products; only archives matching the catalog digest are reused.
 - Offer unanswered for 10 s: `NoAnswer` (another host holds the
   endpoint). No request for 60 s: rescind (`NotStarted`, `Stalled`; the
   pods have no timeout of their own). A drop: re-offer the identical

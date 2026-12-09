@@ -966,6 +966,7 @@ mod tests {
             version,
             build: "9A348".into(),
             package: None,
+            archive_sha256: None,
             id: None,
         };
         let ready = state(EarStatus::InCase, ChargingStatus::Charging, OLD);

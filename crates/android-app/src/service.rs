@@ -55,7 +55,7 @@ pub(crate) enum Event {
     /// current release, `None` when it failed.
     Catalog(Vec<String>, Option<Release>),
     /// The release's package for the update, `None` when it couldn't be had.
-    Package(Option<Package>),
+    Package(u64, Option<Package>),
     Stop,
 }
 
@@ -219,7 +219,9 @@ fn service_main(jvm: JavaVM, events: crossbeam_channel::Receiver<Event>) {
                 }
                 catalog.found(models, release);
             }
-            Some(Event::Package(package)) => effects.extend(engine.package(package, now)),
+            Some(Event::Package(download_id, package)) => {
+                effects.extend(engine.package(download_id, package, now))
+            }
             Some(Event::Nearby(advertisers)) => {
                 let keys = bluetooth::stored_keys()
                     .inspect_err(|e| tracing::warn!("reading the AirPods' keys: {e:#}"))
@@ -265,14 +267,15 @@ fn service_main(jvm: JavaVM, events: crossbeam_channel::Receiver<Event>) {
                         .as_deref()
                         .and_then(|model| catalog.latest(model))
                         .cloned();
-                    match engine
-                        .prepare_update(release.clone(), crate::proto::update::Goal::Install)
-                    {
-                        Ok(started) => {
-                            effects.extend(started);
-                            if let Some(release) = release {
-                                fetch_package(&client, release, cache.clone());
-                            }
+                    match engine.prepare_update(release, crate::proto::update::Goal::Install) {
+                        Ok(request) => {
+                            effects.extend(request.effects);
+                            fetch_package(
+                                &client,
+                                request.download_id,
+                                request.release,
+                                cache.clone(),
+                            );
                         }
                         // The engine shows it as the update's status.
                         Err(refusal) => tracing::info!(%refusal, "firmware update refused"),
@@ -428,11 +431,11 @@ fn check_catalog(client: &Client, models: Vec<String>) {
 
 /// `release`'s package, cached or downloaded, on a thread; reported as
 /// [`Event::Package`].
-fn fetch_package(client: &Client, release: Release, cache: Option<PathBuf>) {
+fn fetch_package(client: &Client, download_id: u64, release: Release, cache: Option<PathBuf>) {
     let client = client.clone();
     thread::spawn(move || {
         let package = client.fetch(&release, cache.as_deref());
-        post(Event::Package(package));
+        post(Event::Package(download_id, package));
     });
 }
 

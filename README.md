@@ -185,9 +185,13 @@ than what they run, and install it themselves, as they do from an iPhone.
 It was done from Linux (9.0.348 to 9.1.47); the phone runs the same code.
 Still, if an update goes wrong, only Apple can fix it.
 
-**The case isn't updated.** Its firmware is in the same package but is
-never offered. A case on firmware before 9.0 can be updated only by an
-iPhone or Mac that has the AirPods in Find My; from 9.0 on it can be
+**The case isn't updated.** On AirPods Pro 3, the A3063 primary bud uses
+Apple's A3064 earbud catalog. The A3122 charging case has its own package.
+
+On AirPods Pro 2 (USB-C), the earbud package also contains case firmware.
+Calvados offers the earbud image only. A case on firmware before 9.0 can
+be updated only by an iPhone or Mac that has the AirPods in Find My; from
+9.0 on it can be
 reached through the buds, which calvados doesn't do yet. To see the
 case's version, plug it into a computer: `lsusb -v -d 05ac:139e | grep
 bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before

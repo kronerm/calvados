@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use protocol::firmware::{BuildId, Release};
 use protocol::superbinary::Package;
+use sha2::{Digest as _, Sha256};
 
 mod catalog;
 
@@ -153,8 +154,8 @@ impl Client {
         Ok(BuildId::new(source, build))
     }
 
-    /// `release`'s package from [`Self::package`], logged; `None` when it
-    /// couldn't be had.
+    /// Fetch or read the release's package from the cache. Returns `None` if
+    /// the download, archive verification or SuperBinary validation fails.
     pub fn fetch(&self, release: &Release, cache: Option<&Path>) -> Option<Package> {
         cache
             .context("no cache directory")
@@ -164,14 +165,15 @@ impl Client {
             .ok()
     }
 
-    /// `release`'s package: `<cache>/<build>.uarp` if it still checks out,
-    /// else downloaded, checked and cached there.
+    /// Reuse only a ZIP whose full hash matches this catalog entry.
     fn package(&self, release: &Release, cache: &Path) -> anyhow::Result<Package> {
-        let path = cache.join(format!("{}.uarp", release.build));
-        let from_cache = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| checked(bytes, release).ok());
-        if let Some(package) = from_cache {
+        let path = release
+            .archive_sha256
+            .map(|digest| cache.join(format!("{}.zip", hex::encode(digest))));
+        if let Some(path) = &path
+            && let Ok(zip) = std::fs::read(path)
+            && let Ok(package) = checked_zip(&zip, release)
+        {
             tracing::info!(path = %path.display(), "firmware package from the cache");
             return Ok(package);
         }
@@ -191,8 +193,10 @@ impl Client {
             .with_config()
             .limit(DOWNLOAD_LIMIT)
             .read_to_vec()?;
-        let package = checked(unzip(&zip)?, release)?;
-        if let Err(e) = store(&path, package.bytes()) {
+        let package = checked_zip(&zip, release)?;
+        if let Some(path) = path
+            && let Err(e) = store(&path, &zip)
+        {
             tracing::warn!(path = %path.display(), "caching the firmware package: {e}");
         }
         Ok(package)
@@ -262,6 +266,14 @@ fn checked(bytes: Vec<u8>, release: &Release) -> anyhow::Result<Package> {
     Ok(package)
 }
 
+fn checked_zip(zip: &[u8], release: &Release) -> anyhow::Result<Package> {
+    if let Some(expected) = release.archive_sha256 {
+        let actual: [u8; 32] = Sha256::digest(zip).into();
+        anyhow::ensure!(actual == expected, "ZIP differs from the catalog");
+    }
+    checked(unzip(zip)?, release)
+}
+
 fn unzip(zip: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
     let mut file = archive.by_name(PACKAGE_NAME)?;
@@ -270,17 +282,44 @@ fn unzip(zip: &[u8]) -> anyhow::Result<Vec<u8>> {
     Ok(bytes)
 }
 
-/// Written aside, then renamed: never a half package under the name.
+/// Concurrent downloads each get a private temporary file. Readers see a
+/// complete archive even if one of the writers exits early.
 fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let partial = path.with_extension("part");
-    path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
-    std::fs::write(&partial, bytes)?;
-    std::fs::rename(&partial, path)
+    use std::io::Write;
+    let directory = path.parent().expect("cache file has a parent");
+    std::fs::create_dir_all(directory)?;
+    let mut partial = tempfile::NamedTempFile::new_in(directory)?;
+    partial.write_all(bytes)?;
+    partial.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn checks_the_catalog_digest_before_opening_the_zip() {
+        let bytes = b"invalid ZIP";
+        let mut release = Release {
+            build: "9B47".into(),
+            version: "9.1.47".parse().unwrap(),
+            package: None,
+            id: None,
+            archive_sha256: Some([0; 32]),
+        };
+        assert_eq!(
+            checked_zip(bytes, &release).unwrap_err().to_string(),
+            "ZIP differs from the catalog"
+        );
+        release.archive_sha256 = Some(Sha256::digest(bytes).into());
+        // A matching digest reaches the ZIP reader, which rejects this fixture.
+        assert!(
+            checked_zip(bytes, &release)
+                .unwrap_err()
+                .is::<zip::result::ZipError>()
+        );
+    }
 
     /// Against Apple's servers: `cargo test -p firmware-fetch -- --ignored`.
     #[test]

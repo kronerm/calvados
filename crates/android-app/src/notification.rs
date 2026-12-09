@@ -727,6 +727,7 @@ mod tests {
             version: "9.0.348".parse().unwrap(),
             build: "9A348".into(),
             package: None,
+            archive_sha256: None,
             id: None,
         };
         let peer = PeerUpdate {
