@@ -11,8 +11,7 @@ A later CachyOS run used an A3064 left primary already running 9.1.47.0
 (UARP v6). With both earbuds docked and the case powered by USB-C, two
 ordinary lid closures announced downstream 1 without a firmware offer.
 On the second closure the case answered the tag 5 query with 8.1.34.0
-(UARP v5). The link dropped after the first closure. Its lifetime during
-an actual case transfer remains unmeasured.
+(UARP v5). The link dropped after the first closure. Later tests on this setup are described below.
 
 ## Case archive and personalization
 
@@ -64,9 +63,24 @@ session cannot resume by replaying the old request. Integrators must discard
 the session on timeout, primary switch or link loss. The Linux preflight
 and sender both check the archive's ticket requirements before an offer.
 
-The device's response to a firmware offer over v5, its negotiated message
-budget, the ROSE ticket exchange and post-install tag 5 remain unverified
-on A3122. The Pro 2 protocol-6 rule was established on different hardware.
+A later experimental host offered the original 9B47 descriptor over protocol
+5. The A3122 echoed the offer and pulled 102,464 bytes of BAPP and 402,712
+bytes of NERF. After requesting ROSE metadata it requested 206 bytes at
+SuperBinary offset 15,758,161, the start of the ROSE data. Its first 48
+bytes are the table header, the next 80 the directory, and the remaining
+78 belong to `rkos`. The host withdrew the offer at that point. This run
+did not establish how the case requests personalization. The subsequent
+case query reported active 8.1.34.0, staged 0.0.0.0 and last error 0/0.
+
+In two short read-only sessions the case acknowledged a bulk information
+query in the ROSE context. The manufacturer query timed out after 12 s.
+The chip-model query received a status-zero echo matching the complete
+query, then the link closed before a correlated values message. The
+model and device-specific signing inputs remain unknown. The observed
+accessory-originated dynamic offer carried the descriptor tag `MTIC`.
+A descriptor tag and a payload tag inside an asset are separate fields.
 The Linux daemon has no live case-update command.
 
-See also the [Pro 2 case investigation](case.md).
+See the [offline ROSE diagnostics](../tools/firmware/rose/README.md) for a
+transport-independent replay and comparison of the two Apple packages,
+and the [Pro 2 case investigation](case.md) for earlier hardware.

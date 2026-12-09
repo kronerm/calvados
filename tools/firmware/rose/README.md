@@ -1,0 +1,102 @@
+# ROSE diagnostics for 9B47
+
+This directory contains offline tests for the A3122 charging case and the
+A3064 earbud catalog. Calvados can display metadata from its own Linux UARP
+session. The replay uses the same decoder and runs before D-Bus initialization.
+
+## Reproduce the offline verification
+
+From the repository root, using cached Cargo dependencies, Python 3, a C
+compiler, pkg-config, libtatsu and libplist, run
+
+```sh
+tools/firmware/rose/run-offline.sh /path/to/A3122-9B47.zip /path/to/A3064-9B47.zip
+```
+
+The runner pins both compressed archives by size and SHA-256, checks their
+three measured ROSE entries against their table contents, exercises the
+native libtatsu Rose builder for each model, runs the Rust workspace tests,
+and replays the case archive in memory through the range server. It also
+replays a historical case descriptor and a **synthetic** transcript
+at the offset of the last observed case pull. An additional synthetic test
+reassembles a device-originated request for the case and both earbud routes,
+checks all three stock digests, and rejects incomplete traces. The runner accepts local ZIPs
+and has no download step. The native builder writes its request to a local
+pipe and calls no TSS transport. Temporary files contain public package
+inputs; the runner removes them on exit.
+
+## Individual checks
+
+```sh
+python3 tools/firmware/rose/package.py compare A3122.zip A3064.zip
+calvados firmware replay-rose < tools/firmware/rose/case-discovery.trace
+python3 tools/firmware/rose/progress.py A3122 A3122.zip 1 < observations.jsonl
+python3 tools/firmware/rose/package.py request-asset A3122 A3122.zip local-request.uarp
+python3 tools/firmware/rose/package.py fields local-rap-parameters.plist
+```
+
+* **Package comparison.** The two archives share the ROSE data and
+  personalization metadata, including the three SHA-384 measurements.
+  Their FTAB data differ. The report lists each payload's metadata and data
+  ranges. Packaging alone cannot establish which payload a device stages.
+  Keep the catalog ZIP for the intended model even where descriptors match.
+* **Replay.** Each input line is `rx HEX` or `tx HEX` from the host's point
+  of view. HEX contains one complete UARP message including its six-byte
+  header, without AACP framing. Preserve outer relays. Insert `reset` when
+  the connection or primary changes. Errors identify the input line.
+  The historical fixture contains the original inner messages and recorded
+  endpoint, with reconstructed outer headers. It includes a protocol-5 reply
+  and an incoming MTIC offer. It contains no personalization response.
+* **Observation in a later Linux session.** Use the patched daemon with
+  `RUST_LOG=off,calvados::rose=debug` as its sole log filter. This observes
+  only the daemon's own AACP connection; it cannot monitor a second
+  updater. For an existing read-only probe, feed its sent and received
+  UARP messages through an anonymous pipe to `firmware replay-rose`.
+  Adding the observer creates no UARP messages. Save the redacted output.
+  `endpoint: null` means the primary, `1` the case and `2` the other bud.
+  A downstream number identifies a route within that session.
+* **Range analysis.** Use endpoint `1` for the case and `primary` or `2`
+  for the earbuds. The tool matches the normal host offer and its descriptor
+  echo before attributing ranges. A response must match a previously observed
+  request on that route. It reports repeats individually. Cross-boundary
+  reads report only the portion inside ROSE. Both 9B47 offers have the same
+  shape, so the operator supplies the archive used by the sender. A matched
+  response demonstrates observed traffic. Installation requires a subsequent
+  active-version reading from the intended endpoint.
+* **Request inventory.** If a complete dynamic SuperBinary is already available
+  locally, the inspector recognizes a single IM4M payload and compares
+  its known component measurements with the selected stock ZIP. It lists
+  field lengths, the parent asset ID when present, and whether the file
+  declares ROSE and Rap. A missing measurement stays absent. This parser
+  has synthetic test coverage. No A3122 request asset was available to
+  validate the format on hardware. It does not retrieve the asset or
+  authenticate its origin.
+* **Reassembly from an existing capture.** If the normal controller already
+  pulled the asset, run `python3 tools/firmware/rose/capture_request.py /path/to/calvados A3122 A3122.zip 1 ASSET_ID session.trace`.
+  Use the ID of the incoming dynamic offer. The input is a local regular file
+  in replay format. The tool reads it twice, passes it through the Rust decoder,
+  checks direction, endpoint, exact descriptor echo and corresponding ranges,
+  and assembles the bytes only in memory. It rejects conflicting retries and
+  incomplete transfers, and prints the request inventory described above.
+  Metrics and crash-log offers are excluded. The diagnostic size limit is
+  1 MiB. A metadata-only JSON report cannot reconstruct the asset. Keep any
+  original trace private; share the redacted inventory.
+* **Device parameter inventory.** The input must be an existing top-level
+  Rap parameter dictionary, XML or binary plist. The report gives presence,
+  type errors and byte lengths for known fields. It distinguishes nonce from
+  nonce hash and redacts identifiers and challenge bytes. A well-typed
+  dictionary alone cannot establish freshness, origin or eligibility.
+
+The observer associates bulk replies with the latest query on the same
+route. An exact acknowledgement and a matching data response are reported
+as separate events. A partial set of fields stays unmatched. A correlated
+four-byte `0x88B29105` is printed as an unsigned number so its interpretation
+can be checked. All other bulk values stay redacted. A dynamic offer's tag
+describes the offer. Only the asset contents can establish its payload tag.
+
+The native check uses the public component measurements as inputs to the
+[Rose builder in libtatsu](https://github.com/libimobiledevice/libtatsu/blob/5be0a015d293fe942833ea4bf5d14d98e539fd4f/src/tss.c).
+The original BuildManifest contributes zero Rap measurements; the three
+verified entries contribute three. A request flag is distinct from a
+ticket issued by Apple. The A3122 exchange establishing its device inputs,
+ticket delivery and post-install version remains open.

@@ -1,0 +1,73 @@
+"""Integration check with a synthetic request carrying the stock public digests."""
+import json
+import struct
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from package import NAMES, inspect
+
+HERE = Path(__file__).resolve().parent
+
+
+def tlv(tag, value):
+    return struct.pack(">II", tag, len(value)) + value
+
+
+def request_asset(components):
+    metadata = tlv(0x88B29101, b"ROSE") + tlv(0x88B29103, b"Rap") + tlv(0x88B29102, b"\x00\x01")
+    metadata += tlv(0x88B29108, b"synthetic-private-marker")
+    for tag, name in NAMES.items():
+        row = tlv(0x88B29111, tag) + tlv(0x88B29112, name.encode())
+        metadata += tlv(0x88B29110, row + tlv(0x88B29113, components["Rap," + name]["Digest"]))
+    size = 84 + len(metadata)
+    header = struct.pack(">3I16x4I", 3, 44, size, 0, 0, 44, 40)
+    return header + struct.pack(">I4s4I4I", 40, b"IM4M", 0, 0, 0, 0, 84, len(metadata), size, 0) + metadata
+
+
+def fixture(content, endpoint):
+    messages = ["reset"]
+    def append(direction, kind, body):
+        message = struct.pack(">HHH", kind, len(body), len(messages)) + body
+        if endpoint is not None:
+            message = struct.pack(">4H", 0x1b, len(message) + 2, len(messages), endpoint) + message
+        messages.append(direction + " " + message.hex())
+    descriptor = struct.pack(">4sHH16sIH", bytes(4), 2, 9, bytes(16), len(content), 1)
+    append("rx", 5, descriptor)
+    append("tx", 13, descriptor)
+    for offset in range(0, len(content), 157):
+        data = content[offset:offset+157]
+        request = struct.pack(">HIH", 9, offset, len(data))
+        append("tx", 6, request)
+        append("rx", 7, b"\0\0" + request + struct.pack(">H", len(data)) + data)
+    return messages
+
+
+def check(binary, model, archive, endpoint):
+    _, _, components = inspect(model, archive)
+    content = request_asset(components)
+    lines = fixture(content, endpoint)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "synthetic.trace"
+        command = [sys.executable, "-B", HERE / "capture_request.py", binary, model, archive,
+                   str(endpoint) if endpoint else "primary", "9", path]
+        path.write_text("\n".join(lines) + "\n")
+        result = subprocess.run(command, capture_output=True, check=True, timeout=15)
+        report = json.loads(result.stdout)["payload_metadata"]
+        if (report.get("measured_components") != dict.fromkeys(components, True)
+                or not report.get("declares_ROSE") or not report.get("declares_Rap")
+                or b"synthetic-private" in result.stdout):
+            raise ValueError("unexpected completed request inventory")
+        path.write_text("\n".join(lines[:-1]) + "\n")
+        short = subprocess.run(command, capture_output=True, timeout=15)
+        if short.returncode == 0 or b"incomplete selected asset" not in short.stderr:
+            raise ValueError("incomplete trace was not detected")
+        print(model, "synthetic request reassembled and checked; incomplete trace rejected")
+
+
+if __name__ == "__main__":
+    binary, case, buds = map(Path, sys.argv[1:])
+    check(binary, "A3122", case, 1)
+    check(binary, "A3064", buds, None)
+    check(binary, "A3064", buds, 2)

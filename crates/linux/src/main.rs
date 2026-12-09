@@ -10,6 +10,7 @@ mod hci;
 mod mpris;
 mod pipewire;
 mod presence;
+mod rose_trace;
 mod state;
 
 use std::io::IsTerminal as _;
@@ -243,6 +244,7 @@ impl<'a> Aacp<'a> {
 /// The daemon: attach whenever BlueZ reports the pods connected (never
 /// paging them), and drive the engine with everything that happens.
 async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedReceiver<Input>) {
+    let mut observer = rose_trace::Observer::default();
     let mut aacp = Aacp::attach(daemon, Duration::ZERO);
     let mut playback = daemon.media.as_ref().map(mpris::Media::playback);
     let mut catalog = firmware::Catalog::new();
@@ -258,12 +260,19 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
         let wake = engine.next_wake().map(tokio::time::Instant::from_std);
         let effects = tokio::select! {
             arrived = aacp.next() => match arrived {
-                Ok(Arrived::Attached(pods)) => engine.connected(pods, Instant::now()),
+                Ok(Arrived::Attached(pods)) => {
+                    observer = rose_trace::Observer::default();
+                    tracing::debug!(target: "calvados::rose", "session started");
+                    engine.connected(pods, Instant::now())
+                },
                 Ok(Arrived::Packets(packets)) => {
                     let now = Instant::now();
                     packets
                         .into_iter()
-                        .inspect(|packet| tracing::debug!(?packet, "rx"))
+                        .inspect(|packet| {
+                            tracing::debug!(?packet, "rx");
+                            observer.received(packet);
+                        })
                         .flat_map(|packet| engine.handle(packet, now))
                         .collect()
                 }
@@ -330,7 +339,7 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
             }
         };
         for effect in effects {
-            if let Err(e) = perform(daemon, aacp.session(), effect).await {
+            if let Err(e) = perform(daemon, aacp.session(), effect, &mut observer).await {
                 aacp.down(daemon, &mut engine, &e);
                 break;
             }
@@ -364,12 +373,18 @@ async fn receive(session: &mut Session) -> anyhow::Result<Vec<Packet>> {
 }
 
 /// Perform one engine [`Effect`]; an error ends the session.
-async fn perform(daemon: &Daemon, session: Option<&Session>, effect: Effect) -> anyhow::Result<()> {
+async fn perform(
+    daemon: &Daemon,
+    session: Option<&Session>,
+    effect: Effect,
+    observer: &mut rose_trace::Observer,
+) -> anyhow::Result<()> {
     let pods = session.map(|session| session.device.address());
     match effect {
         Effect::Send(bytes) => {
             if let Some(session) = session {
                 session.stream.send(&bytes).await?;
+                observer.sent(&bytes);
             }
         }
         Effect::RouteAudio => {
