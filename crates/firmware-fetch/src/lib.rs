@@ -250,6 +250,25 @@ impl Seek for Ranges<'_> {
     }
 }
 
+/// Open the exact Apple case archive used in the A3122 9B47 hardware study.
+/// The A3064 manifest names the same product and release. Verify the catalog
+/// measurement before trusting ZIP sizes or payload metadata.
+pub fn a3122_9b47_archive(path: &Path) -> anyhow::Result<Package> {
+    use sha2::{Digest, Sha256};
+
+    const SIZE: u64 = 12_531_641;
+    const MEASUREMENT: &str = "3ad0de779ca60540795e96388d29193ff7963be3f24b832d2cb711b2a5046201";
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(SIZE + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(
+        bytes.len() as u64 == SIZE && format!("{:x}", Sha256::digest(&bytes)) == MEASUREMENT,
+        "archive does not match Apple's A3122 9B47 catalog measurement"
+    );
+    Ok(Package::parse(unzip(&bytes)?)?)
+}
+
 /// `bytes` as `release`'s package, checked.
 fn checked(bytes: Vec<u8>, release: &Release) -> anyhow::Result<Package> {
     let package = Package::parse(bytes)?;

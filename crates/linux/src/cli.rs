@@ -32,6 +32,7 @@ usage: calvados                      run the daemon
        calvados firmware status     the firmware, the latest release, an update
        calvados firmware update     update the AirPods to the latest release
        calvados firmware cancel     stop an update
+       calvados firmware check-case-9b47 ZIP   check the A3122 archive offline
        calvados firmware try-probe-case
                                     ask the case its version through a bud
                                     (needs a newer release; never installs)";
@@ -87,6 +88,22 @@ trait Calvados {
 
 pub async fn run(args: &[String]) -> anyhow::Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if let ["firmware", "check-case-9b47", path] = args[..] {
+        let package = firmware_fetch::a3122_9b47_archive(std::path::Path::new(path))?;
+        println!("Verified Apple A3122 9B47 archive ({})", package.version());
+        let requirements = package.case_ticket_requirements()?;
+        for (tag, prefix) in &requirements {
+            println!(
+                "{} requires an Apple {prefix} ticket",
+                String::from_utf8_lossy(tag)
+            );
+        }
+        anyhow::ensure!(
+            requirements.is_empty(),
+            "case update unavailable: UARP ticket exchange is not implemented"
+        );
+        return Ok(());
+    }
     let bus = zbus::Connection::session().await?;
     // Uncached: every read asks the daemon, so nothing lags a signal.
     let proxy = CalvadosProxy::builder(&bus)

@@ -11,8 +11,8 @@ use crate::superbinary::Package;
 /// Each request supplies its own offset, so a repeated pull returns the same
 /// bytes. The parent and child sessions have separate message ID sequences.
 pub struct CaseRelay<'a> {
-    package: &'a Package,
-    asset: u16,
+    pub(super) package: &'a Package,
+    pub(super) asset: u16,
     max_data: u16,
 }
 

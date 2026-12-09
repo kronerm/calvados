@@ -87,6 +87,15 @@ fn replay_real_case_archive() {
         .unwrap();
     let package = Package::parse(raw).unwrap();
     assert_eq!(package.version().to_string(), "9.1.47");
+    assert_eq!(
+        package.case_ticket_requirements().unwrap(),
+        vec![(*b"ROSE", "Rap")]
+    );
+    use protocol::uarp::case_transfer::{CannotOffer, CaseTransfer};
+    assert!(matches!(
+        CaseTransfer::offer(&package, ASSET, INNER_MTU as u16, 4, 17),
+        Err(CannotOffer::TicketRequired(tag)) if tag == *b"ROSE"
+    ));
     let offer = package.offer(ASSET);
     let framed = wrap(&offer.encode(3), CASE, 17);
     let inner = case_message(&framed).unwrap();

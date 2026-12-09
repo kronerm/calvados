@@ -185,13 +185,20 @@ than what they run, and install it themselves, as they do from an iPhone.
 It was done from Linux (9.0.348 to 9.1.47); the phone runs the same code.
 Still, if an update goes wrong, only Apple can fix it.
 
-**The case isn't updated.** Its firmware is in the same package but is
+**AirPods Pro 2 charging case.** Its firmware is in the same package but is
 never offered. A case on firmware before 9.0 can be updated only by an
 iPhone or Mac that has the AirPods in Find My; from 9.0 on it can be
 reached through the buds, which calvados doesn't do yet. To see the
 case's version, plug it into a computer: `lsusb -v -d 05ac:139e | grep
 bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 (7.1 to 8.1).
+
+**AirPods Pro 3 charging case (A3122).** With the earbuds on 9B47, the
+case reported 8B34 through the primary when the lid closed. Its Apple
+archive includes a ROSE payload requiring personalization. On Linux,
+`calvados firmware check-case-9b47 ZIP` checks that exact archive locally
+and reports the outstanding signing requirement before any Bluetooth
+connection. See the [A3122 hardware observations and tests](docs/a3122-case-relay.md).
 
 ## Logs
 

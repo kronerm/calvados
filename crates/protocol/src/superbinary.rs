@@ -195,6 +195,46 @@ impl Package {
         })
     }
 
+    /// Payloads that require Apple signing during a case transfer. The earbuds
+    /// only consume FTAB; their update path need not inspect other payloads.
+    pub fn case_ticket_requirements(&self) -> Result<Vec<([u8; 4], &str)>, PackageError> {
+        let headers = range(&self.bytes, 36, self.length, "payload headers")?;
+        if (headers.end - headers.start) % PAYLOAD_HEADER_LEN != 0 {
+            return Err(PackageError::Range("partial payload header"));
+        }
+        let mut required = Vec::new();
+        for at in (headers.start..headers.end).step_by(PAYLOAD_HEADER_LEN as usize) {
+            let metadata = range(&self.bytes, at + 24, self.length, "payload metadata")?;
+            let mut personalize = None;
+            let mut prefix = None;
+            for (kind, value) in tlvs(slice(&self.bytes, &metadata))? {
+                match kind {
+                    0x88B2_9100 if personalize.is_none() => {
+                        let word = value.try_into().map_err(|_| PackageError::MetadataTlv)?;
+                        personalize = Some(u32::from_be_bytes(word) != 0);
+                    }
+                    0x88B2_9103 if prefix.is_none() => {
+                        prefix = Some(
+                            std::str::from_utf8(value).map_err(|_| PackageError::MetadataTlv)?,
+                        );
+                    }
+                    0x88B2_9100 | 0x88B2_9103 => return Err(PackageError::MetadataTlv),
+                    _ => {}
+                }
+            }
+            if personalize == Some(true) {
+                let tag = self.bytes[at as usize + 4..at as usize + 8]
+                    .try_into()
+                    .map_err(|_| PackageError::Range("payload tag"))?;
+                let prefix = prefix
+                    .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric()))
+                    .ok_or(PackageError::MetadataTlv)?;
+                required.push((tag, prefix));
+            }
+        }
+        Ok(required)
+    }
+
     /// The same package claiming the next release, for a case probe when
     /// nothing newer exists: the pods take only a newer offer, and compare
     /// `FTAB`'s own version too (docs/case.md). Never stageable: at the
@@ -256,6 +296,50 @@ pub(crate) mod tests {
     /// length (Apple's files have some).
     pub(crate) fn package_bytes() -> Vec<u8> {
         package_bytes_with(FTAB_DATA)
+    }
+
+    #[test]
+    fn case_ticket_metadata_is_scoped_to_its_payload() {
+        fn with_metadata(entries: &[(u32, &[u8])]) -> Package {
+            let mut raw = package_bytes();
+            let start = raw.len() as u32;
+            for (tag, value) in entries {
+                raw.extend_from_slice(&tag.to_be_bytes());
+                raw.extend_from_slice(&(value.len() as u32).to_be_bytes());
+                raw.extend_from_slice(value);
+            }
+            let end = raw.len() as u32;
+            raw[8..12].copy_from_slice(&end.to_be_bytes());
+            let at = HEADER_LEN as usize + 24;
+            raw[at..at + 4].copy_from_slice(&start.to_be_bytes());
+            raw[at + 4..at + 8].copy_from_slice(&(end - start).to_be_bytes());
+            Package::parse(raw).unwrap()
+        }
+        let required = (0x88B2_9100, &1u32.to_be_bytes()[..]);
+        let prefix = (0x88B2_9103, &b"Rap"[..]);
+        assert_eq!(
+            with_metadata(&[required, prefix])
+                .case_ticket_requirements()
+                .unwrap(),
+            vec![(*b"AUCH", "Rap")]
+        );
+        assert!(
+            with_metadata(&[prefix])
+                .case_ticket_requirements()
+                .unwrap()
+                .is_empty()
+        );
+        for invalid in [
+            vec![required],
+            vec![required, required, prefix],
+            vec![required, prefix, prefix],
+            vec![(0x88B2_9100, &[1][..]), prefix],
+        ] {
+            assert!(matches!(
+                with_metadata(&invalid).case_ticket_requirements(),
+                Err(PackageError::MetadataTlv)
+            ));
+        }
     }
 
     /// The same with `ftab` as FTAB's data.

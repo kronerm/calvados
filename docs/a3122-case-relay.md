@@ -7,6 +7,28 @@ status 0 and protocol 5, followed by running firmware 8.1.34. This capture
 establishes communication through the primary. It contains no case
 firmware offer, acceptance, data pull or installation.
 
+A later CachyOS run used an A3064 left primary already running 9.1.47.0
+(UARP v6). With both earbuds docked and the case powered by USB-C, two
+ordinary lid closures announced downstream 1 without a firmware offer.
+On the second closure the case answered the tag 5 query with 8.1.34.0
+(UARP v5). The link dropped after the first closure. Its lifetime during
+an actual case transfer remains unmeasured.
+
+## Case archive and personalization
+
+`calvados firmware check-case-9b47 ZIP` verifies the complete A3122 ZIP
+against Apple's catalog measurement before opening it. This command works
+without a session bus, network or Bluetooth. It exits unsuccessfully if the
+case asset needs a ticket that Calvados cannot obtain and deliver.
+
+The 9B47 ROSE payload has metadata 0x88B29100 set to 1, prefix
+0x88B29103 set to `Rap`, and measurements for RTKitOS, SoftwareBinaryDsp1
+and RTKitIOConfig. The ZIP BuildManifest has AudioAP1 entries. The Rose
+request builder in [libtatsu](https://github.com/libimobiledevice/libtatsu/blob/master/src/tss.c)
+uses Rap manifest entries and parameters including the device ECID and
+nonce. No authenticated A3122 exchange establishing how to obtain these
+parameters and deliver the returned ticket has been captured here.
+
 ## Offline replay
 
 The protocol crate decodes the discovery result and can build a reply to
@@ -33,25 +55,18 @@ binary is distributed with the test. The synthetic peer requests the
 entire binary to exercise offsets; a real accessory selects its own ranges.
 The 242-byte inner budget is a Pro 2 reference value used by the fixture.
 
-## What a live updater still needs
+## Transfer state and remaining hardware work
 
-- Bind the case session to the intended accessory, the current primary
-  and a freshly verified A3122 catalog entry. A build label or an
-  `AirPods3,4` manifest also matches the earbud package.
-- Establish how a case-only session is opened and kept available when the
-  buds already run 9B47. Determine which operations the A3122 accepts at
-  the negotiated version and what inner message size it supports. The
-  protocol-6 offer rule documented for Pro 2 does not settle the question
-  for this model.
-- Drive offer acceptance, rejection, timeouts, teardown on endpoint loss
-  or a primary change, and independent message sequences for both sessions.
-  The case archive includes BAPP, NERF, STFW and ROSE alongside FTAB.
-  The earbud updater measures progress against FTAB alone. The payloads
-  the case selects, and any Apple authorization or personalization it
-  requires, are unverified. A catalog hash is an integrity check only.
-- Track the case's own processing result and verify its running version
-  after installation. An earbud staging acknowledgement or a successful
-  replay cannot establish either result.
+The in-memory sender compares the complete offer echo, serves range retries,
+acknowledges processing for its own asset and records staging only on a
+case notification after data has been served. A rejected or interrupted
+session cannot resume by replaying the old request. Integrators must discard
+the session on timeout, primary switch or link loss. The Linux preflight
+and sender both check the archive's ticket requirements before an offer.
 
-See also the [Pro 2 case investigation](case.md) for the corresponding
-observations on that hardware.
+The device's response to a firmware offer over v5, its negotiated message
+budget, the ROSE ticket exchange and post-install tag 5 remain unverified
+on A3122. The Pro 2 protocol-6 rule was established on different hardware.
+The Linux daemon has no live case-update command.
+
+See also the [Pro 2 case investigation](case.md).

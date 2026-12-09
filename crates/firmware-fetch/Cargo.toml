@@ -10,6 +10,7 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
+sha2 = "0.10"
 plist = { version = "1.10", default-features = false }
 protocol = { path = "../protocol" }
 tracing = "0.1"
