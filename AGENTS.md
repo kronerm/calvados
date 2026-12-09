@@ -352,7 +352,8 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   (Nov 13: 92 s with only SDP and AACP). Also the update's I/O through
   `firmware-fetch`, as on Linux: the catalog checked once a day per product
   (`Catalog::due`), the package fetched on `UPDATE_FIRMWARE`, each on a
-  thread posting `Event::Catalog` / `Event::Package`. A package result carries
+  thread replying to the service loop that started it. Its weak sender
+  expires when the service stops. Within that loop, a package result carries
   the download ID so a cancelled request cannot finish a later update. The
   verified ZIP is cached in `getCacheDir` by catalog SHA-256, as on Linux.
   This is the app's only use of `INTERNET`.
