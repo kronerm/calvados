@@ -83,7 +83,10 @@ On an A3063 primary running 8B34, both GATT and AACP returned UARP
 protocol 5 and running version `8.1.34.0` (information tag 5). With both
 buds in the open, USB-powered case and Linux as the only connected host,
 the A3064 9B47 package went from the first data request to `Staged` in
-6 min 10 s over AACP.
+6 min 10 s over AACP. After about 30 minutes with the lid closed and the
+case charging, Calvados reported `updated to 9.1.47`. An independent GATT
+read returned protocol 6 and `9.1.47.0` for the running firmware (tag 5).
+Tag 6 still returned `8.1.34.0` in that session. No case image was offered.
 
 The A3064 catalog lists the firmware as `91.3431000029700000.0`. Its
 build label `9B47` supplies the release number; the SuperBinary header

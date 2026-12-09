@@ -182,7 +182,9 @@ shows the progress meanwhile.
 
 **How safe is it?** The AirPods only accept Apple-signed firmware newer
 than what they run, and install it themselves, as they do from an iPhone.
-It was done from Linux (9.0.348 to 9.1.47); the phone runs the same code.
+Linux updates have been verified on AirPods Pro 2 (USB-C) from 9A348 to
+9B47 and on AirPods Pro 3 (A3063 primary) from 8B34 to 9B47. The Android
+app uses the same update engine. See the [hardware results](docs/uarp.md#observed-on-real-pods).
 Still, if an update goes wrong, only Apple can fix it.
 
 **The case isn't updated.** On AirPods Pro 3, the A3063 primary bud uses
