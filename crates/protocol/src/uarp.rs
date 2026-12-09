@@ -45,6 +45,7 @@ enum Sent {
     VersionDiscovery = 0x01,
     InformationRequest = 0x03,
     AssetAvailable = 0x05,
+    DataRequest = 0x06,
     DataResponse = 0x07,
     Rescind = 0x0C,
     AssetAvailableAck = 0x0D,

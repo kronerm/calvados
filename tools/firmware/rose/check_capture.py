@@ -15,9 +15,9 @@ def tlv(tag, value):
     return struct.pack(">II", tag, len(value)) + value
 
 
-def request_asset(components):
+def request_asset(components, *, identity=None):
     metadata = tlv(0x88B29101, b"ROSE") + tlv(0x88B29103, b"Rap") + tlv(0x88B29102, b"\x00\x01")
-    metadata += tlv(0x88B29108, b"synthetic-private-marker")
+    metadata += tlv(0x88B29108, b"synthetic-private-marker") if identity is None else identity
     for tag, name in NAMES.items():
         row = tlv(0x88B29111, tag) + tlv(0x88B29112, name.encode())
         metadata += tlv(0x88B29110, row + tlv(0x88B29113, components["Rap," + name]["Digest"]))
@@ -26,16 +26,20 @@ def request_asset(components):
     return header + struct.pack(">I4s4I4I", 40, b"IM4M", 0, 0, 0, 0, 84, len(metadata), size, 0) + metadata
 
 
-def fixture(content, endpoint):
+def fixture(content, endpoint, *, tag=bytes(4), before_offer=(), after_echo=()):
     messages = ["reset"]
     def append(direction, kind, body):
         message = struct.pack(">HHH", kind, len(body), len(messages)) + body
         if endpoint is not None:
             message = struct.pack(">4H", 0x1b, len(message) + 2, len(messages), endpoint) + message
         messages.append(direction + " " + message.hex())
-    descriptor = struct.pack(">4sHH16sIH", bytes(4), 2, 9, bytes(16), len(content), 1)
+    for frame in before_offer:
+        append(*frame)
+    descriptor = struct.pack(">4sHH16sIH", tag, 2, 9, bytes(16), len(content), 1)
     append("rx", 5, descriptor)
     append("tx", 13, descriptor)
+    for frame in after_echo:
+        append(*frame)
     for offset in range(0, len(content), 157):
         data = content[offset:offset+157]
         request = struct.pack(">HIH", 9, offset, len(data))

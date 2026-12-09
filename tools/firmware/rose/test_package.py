@@ -73,6 +73,36 @@ class LocalRequest(unittest.TestCase):
             self.assertEqual(block["measured_components"][key], matches)
             self.assertNotIn("private-marker", json.dumps(report))
 
+    def test_rap_decoding_uses_the_nonce_and_the_selected_payload_scope(self):
+        from package import im4m_device_parameters, tlvs
+        from check_capture import request_asset
+        components = {"Rap," + name: {"Digest": hashlib.sha384(tag).digest()} for tag, name in NAMES.items()}
+        # Reuse the stock-shaped measurement rows; replace the test identity
+        # explicitly so the raw challenge and its hash cannot be interchanged.
+        blob = request_asset(components)
+        rows = b"".join(tlv(tag, value) for tag, value in tlvs(blob[84:])
+                        if tag in (0x88B29101, 0x88B29102, 0x88B29103, 0x88B29110))
+        ecid = tlv(0x88B29106, bytes.fromhex("0102030405060708"))
+        nonce = tlv(0x88B29107, b"raw-challenge")
+        hashed = tlv(0x88B29108, b"different-digest")
+        mode = tlv(0x88B2910B, bytes(4))
+        asset = self.asset(rows + ecid + nonce + hashed + mode)
+        expected = {"Rap,ECID": 0x0102030405060708, "Rap,Nonce": b"raw-challenge", "Rap,ProductionMode": False}
+        self.assertEqual(im4m_device_parameters(asset, components, 1), expected)
+        for extra in (ecid + hashed, nonce, ecid + nonce + nonce, ecid + tlv(0x88B29107, bytes(32)),
+                      nonce + tlv(0x88B29106, b"x"), ecid + nonce + tlv(0x88B2910A, bytes([0, 0, 0, 2])),
+                      ecid + nonce + tlv(0x88B29125, b"variant"), ecid + nonce + tlv(0x88B29135, b"x")):
+            with self.subTest(length=len(extra)), self.assertRaises(ValueError):
+                im4m_device_parameters(self.asset(rows + extra), components, 1)
+        with self.assertRaises(ValueError):
+            im4m_device_parameters(asset, components, 2)
+        with self.assertRaises(ValueError):
+            im4m_device_parameters(asset, components | {"Rap,RTKitOS": {"Digest": bytes(48)}}, 1)
+        overlapped = bytearray(asset)
+        struct.pack_into(">II", overlapped, 28, 84, 8)
+        with self.assertRaises(ValueError):
+            im4m_device_parameters(overlapped, components, 1)
+
     def test_reject_unrelated_or_incomplete_request(self):
         from package import request_inventory
         field = tlv(0x88B29101, b"ROSE")

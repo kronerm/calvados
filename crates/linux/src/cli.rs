@@ -34,6 +34,8 @@ usage: calvados                      run the daemon
        calvados firmware cancel     stop an update
        calvados firmware replay-rose     summarize UARP messages from stdin offline
        calvados firmware inspect-rap-response FILE   inspect a saved TSS response offline
+       calvados firmware replay-rap-reply REQUEST_ASSET TSS_RESPONSE PARENT_ID
+                                    replay a saved ROSE exchange offline
        calvados firmware check-case-9b47 ZIP   check the A3122 archive offline
        calvados firmware try-probe-case
                                     ask the case its version through a bud
@@ -97,19 +99,27 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
         let ["firmware", "inspect-rap-response", path] = args[..] else {
             anyhow::bail!("usage: calvados firmware inspect-rap-response FILE");
         };
-        use std::os::unix::fs::OpenOptionsExt as _;
-        let input = std::fs::File::options()
-            .read(true)
-            .custom_flags(libc::O_NONBLOCK)
-            .open(path)?;
-        anyhow::ensure!(
-            input.metadata()?.is_file(),
-            "expected a saved response file"
-        );
-        let ticket = firmware_fetch::read_rap_ticket(input)?;
+        let ticket = firmware_fetch::read_rap_ticket(saved_file(path)?)?;
         println!(
             "Rap,Ticket: {} bytes (signature and device binding unverified)",
             ticket.len()
+        );
+        return Ok(());
+    }
+    if args.starts_with(&["firmware", "replay-rap-reply"]) {
+        let ["firmware", "replay-rap-reply", request, response, parent] = args[..] else {
+            anyhow::bail!(
+                "usage: calvados firmware replay-rap-reply REQUEST_ASSET TSS_RESPONSE PARENT_ID"
+            );
+        };
+        let report = firmware_fetch::replay_rap_reply(
+            saved_file(request)?,
+            saved_file(response)?,
+            parent.parse::<u16>()?,
+        )?;
+        println!(
+            "IM4M reply replayed: {} ticket bytes, {} SuperBinary bytes (signature and device binding unverified)",
+            report.ticket_bytes, report.reply_bytes
         );
         return Ok(());
     }
@@ -174,6 +184,17 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
         ["firmware", "try-probe-case"] => probe_case(&bus, &proxy).await,
         _ => anyhow::bail!("{USAGE}"),
     }
+}
+
+/// Firmware replay commands only consume bounded, local regular files.
+fn saved_file(path: &str) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let input = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    anyhow::ensure!(input.metadata()?.is_file(), "expected a saved regular file");
+    Ok(input)
 }
 
 /// `on`, `off`, or `toggle` (`current` is only awaited for that).

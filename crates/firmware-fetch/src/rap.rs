@@ -1,5 +1,8 @@
 //! Read an Apple TSS response already available to the controller.
 
+mod reply;
+pub use reply::{RapReplay, replay_rap_reply};
+
 use std::io::{Cursor, Read};
 
 use anyhow::{Context as _, Result, anyhow, ensure};

@@ -2,8 +2,11 @@
 //! already negotiated case session. The transport owns the outer sequence and
 //! discards this session on timeout or link loss.
 
+mod body;
+pub use body::BodyReadError;
+
 use super::case_relay::CaseRelay;
-use super::{CASE, HEADER_LEN, Message, Processing, Received, Sent};
+use super::{CASE, HEADER_LEN, Message, Processing, Received, ReceivedType, Sent};
 use crate::superbinary::{Package, PackageError};
 
 #[derive(Debug)]
@@ -61,11 +64,12 @@ impl Im4mOffer {
 }
 
 /// Receives IM4M offers on one negotiated case endpoint, including when the
-/// controller has no asset of its own to offer. Only the descriptor is retained.
+/// controller has no asset of its own to offer. Body reads are opt-in.
 #[derive(Default)]
 pub struct Im4mReceiver {
     pending: Option<Im4mOffer>,
     last_withdrawal: Option<Withdrawal>,
+    body: body::BodyRead,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -115,9 +119,14 @@ impl Im4mReceiver {
                         return None;
                     }
                     self.pending = None;
+                    self.body = body::BodyRead::default();
                     self.last_withdrawal = Some(withdrawal);
                 }
                 Sent::RescindAck
+            }
+            k if k == Sent::DataResponse as u16 => {
+                self.body.receive(self.pending?, fields);
+                return None;
             }
             k if k == Sent::Sync as u16 && fields.is_empty() => {
                 self.reset();
@@ -134,6 +143,7 @@ pub struct CaseTransfer<'a> {
     offer: Vec<u8>,
     phase: Phase,
     inner_id: u16,
+    inner_mtu: u16,
     served_data: bool,
     connected: bool,
     im4m: Im4mReceiver,
@@ -169,6 +179,7 @@ impl<'a> CaseTransfer<'a> {
                 offer,
                 phase: Phase::AwaitingEcho,
                 inner_id,
+                inner_mtu,
                 served_data: false,
                 connected: true,
                 im4m: Im4mReceiver::default(),
@@ -182,9 +193,24 @@ impl<'a> CaseTransfer<'a> {
     }
 
     /// The incoming descriptor acknowledged on this session, until the case
-    /// withdraws it or the connection ends. No body is requested by this layer.
+    /// withdraws it or the connection ends.
     pub fn pending_im4m(&self) -> Option<Im4mOffer> {
         self.im4m.pending()
+    }
+
+    /// Opt in to reading the accepted case-originated offer. Requests share
+    /// the controller's existing inner sequence with outbound firmware replies.
+    pub fn request_im4m_range(&mut self, outer_id: u16) -> Result<Option<Vec<u8>>, BodyReadError> {
+        let id = self.inner_id.wrapping_add(1).max(1);
+        let packet = self.im4m.request_body_range(self.inner_mtu, id, outer_id)?;
+        if packet.is_some() {
+            self.inner_id = id;
+        }
+        Ok(packet)
+    }
+
+    pub fn take_im4m_body(&mut self) -> Option<(Im4mOffer, Vec<u8>)> {
+        self.im4m.take_body()
     }
 
     /// Keep a terminal result, but never carry an in-progress transfer over
@@ -204,7 +230,7 @@ impl<'a> CaseTransfer<'a> {
             return None;
         }
         let (kind, body) = exact_message(packet)?;
-        if kind == 0x19 && body == CASE.to_be_bytes() {
+        if case_route_reset(kind, body) {
             self.disconnect();
             return None;
         }
@@ -274,6 +300,14 @@ impl<'a> CaseTransfer<'a> {
         }
         reply
     }
+}
+
+// A new announcement, a removal, or a fresh sync on the parent invalidates
+// the previous route, even when the numeric endpoint or asset ID is reused.
+fn case_route_reset(kind: u16, fields: &[u8]) -> bool {
+    (kind == Sent::Sync as u16 && fields.is_empty())
+        || ((kind == ReceivedType::DownstreamAdded as u16 || kind == 0x19)
+            && fields == CASE.to_be_bytes())
 }
 
 fn wrap(inner: &[u8], outer_id: u16) -> Vec<u8> {
@@ -382,6 +416,43 @@ mod tests {
                         );
                         next_inner += 1;
                         assert_eq!(tx.pending_im4m(), Some(parsed));
+                        let body = (0..=255).rev().collect::<Vec<u8>>();
+                        let mut offset = 0;
+                        while let Some(pull) = tx.request_im4m_range(outer_id + 100).unwrap() {
+                            let Received::Relayed {
+                                downstream: CASE,
+                                message,
+                            } = Received::parse(&pull).unwrap()
+                            else {
+                                panic!("expected case relay")
+                            };
+                            let Some(Received::DataRequest {
+                                asset: req_asset,
+                                offset: start,
+                                length,
+                            }) = Received::parse(message)
+                            else {
+                                panic!("expected range request")
+                            };
+                            assert_eq!((req_asset, start as usize), (asset, offset));
+                            assert_eq!(&message[4..6], &next_inner.to_be_bytes());
+                            next_inner += 1;
+                            let end = offset + usize::from(length);
+                            let reply = Message::DataResponse {
+                                status: 0,
+                                asset,
+                                offset: start,
+                                requested: length,
+                                data: &body[offset..end],
+                            };
+                            assert!(
+                                tx.receive(&wrap(&reply.encode(22), 6), outer_id + 101)
+                                    .is_none()
+                            );
+                            offset = end;
+                        }
+                        assert_eq!(tx.take_im4m_body(), Some((parsed, body)));
+                        assert!(tx.take_im4m_body().is_none());
                         assert_eq!(tx.phase(), phase);
                     }
                     Prefix => {
@@ -573,7 +644,12 @@ mod tests {
         assert_eq!(tx.phase(), Phase::Rejected(0x0202));
         tx.disconnect();
         assert_eq!(tx.phase(), Phase::Rejected(0x0202));
-        for cause in [packet(0x19, &CASE.to_be_bytes()), wrap(&packet(0, &[]), 4)] {
+        for cause in [
+            packet(0x19, &CASE.to_be_bytes()),
+            packet(0x17, &CASE.to_be_bytes()),
+            packet(0, &[]),
+            wrap(&packet(0, &[]), 4),
+        ] {
             let mut tx = start();
             tx.receive(&cause, 16);
             assert_eq!(tx.phase(), Phase::Interrupted);

@@ -135,11 +135,8 @@ def inspect(model, path):
             "superbinary_bytes": size, "payload_count": len(ranges), "ranges": ranges, **sections}, identity, components
 
 
-def request_inventory(blob, components):
-    """Describe a locally supplied request asset. Only lengths and comparisons
-    with public package data leave this function. A matching digest does not
-    authenticate the file or establish which accessory supplied it.
-    """
+def im4m_sections(blob):
+    """Return bounded, non-overlapping sections of a one-payload IM4M asset."""
     header = struct.unpack(">3I16x4I", span(blob, 0, 44))
     fmt, header_size, size, meta_at, meta_size, table_at, table_size = header
     if not (1 <= fmt <= 4 and header_size == 44 and size == len(blob)):
@@ -149,38 +146,93 @@ def request_inventory(blob, components):
     row = struct.unpack(">I4s8I", span(blob, table_at, table_size))
     if row[:2] != (40, b"IM4M"):
         raise ValueError("expected IM4M payload")
-    payload_meta, payload_meta_size, data_at, data_size = row[-4:]
-    span(blob, data_at, data_size)
+    payload_at, payload_size, data_at, data_size = row[-4:]
+    end = 0
+    for start, n in sorted([(0, header_size), (table_at, table_size), (meta_at, meta_size),
+                            (payload_at, payload_size), (data_at, data_size)]):
+        if start + n > size or (n and start < end):
+            raise ValueError("overlapping or invalid IM4M sections")
+        if n:
+            end = start + n
+    return span(blob, meta_at, meta_size), span(blob, payload_at, payload_size), data_size
 
-    def metadata_report(offset, size):
-        fields, matched = {}, {}
-        report = {"field_sizes": fields, "measured_components": matched}
-        for tag, value in tlvs(span(blob, offset, size)):
-            if tag != 0x88B29110 and tag in fields:
+
+def request_metadata(metadata, components):
+    fields, matched = {}, {}
+    for tag, value in tlvs(metadata):
+        if tag != 0x88B29110:
+            if tag in fields:
                 raise ValueError("duplicate request field")
-            if tag == 0x88B29110:
-                row = unique(tlvs(value))
-                name = NAMES.get(row.get(0x88B29111))
-                if name is None:
-                    raise ValueError("unrecognized ROSE component")
-                key = "Rap," + name
-                if key in matched:
-                    raise ValueError("duplicate request component")
-                matched[key] = (row.get(0x88B29112) == name.encode() and
-                                row.get(0x88B29113) == components[key]["Digest"])
-            else:
-                fields[tag] = len(value)
-            if tag == 0x88B29101:
-                report["declares_ROSE"] = value == b"ROSE"
-            elif tag == 0x88B29103:
-                report["declares_Rap"] = value == b"Rap"
-            elif tag == 0x88B29102 and len(value) == 2:
-                report["parent_asset_id"] = int.from_bytes(value, "big")
-        return report
+            fields[tag] = value
+            continue
+        row = unique(tlvs(value))
+        name = NAMES.get(row.get(0x88B29111))
+        if name is None:
+            raise ValueError("unrecognized ROSE component")
+        key = "Rap," + name
+        if key in matched:
+            raise ValueError("duplicate request component")
+        matched[key] = (row.get(0x88B29112) == name.encode() and
+                        row.get(0x88B29113) == components[key]["Digest"])
+    return fields, matched
+
+
+def request_inventory(blob, components):
+    """Report lengths and public comparisons without exposing device values."""
+    asset, payload, data_size = im4m_sections(blob)
+
+    def report(metadata):
+        fields, matched = request_metadata(metadata, components)
+        result = {"field_sizes": {k: len(v) for k, v in fields.items()}, "measured_components": matched}
+        if 0x88B29101 in fields:
+            result["declares_ROSE"] = fields[0x88B29101] == b"ROSE"
+        if 0x88B29103 in fields:
+            result["declares_Rap"] = fields[0x88B29103] == b"Rap"
+        parent = fields.get(0x88B29102, b"")
+        if len(parent) == 2:
+            result["parent_asset_id"] = int.from_bytes(parent, "big")
+        return result
 
     return {"payload": "IM4M", "payload_bytes": data_size,
-            "asset_metadata": metadata_report(meta_at, meta_size),
-            "payload_metadata": metadata_report(payload_meta, payload_meta_size)}
+            "asset_metadata": report(asset), "payload_metadata": report(payload)}
+
+
+def im4m_device_parameters(blob, components, parent):
+    """Decode the supported ROSE request profile from a previously received body."""
+    asset, payload, data_size = im4m_sections(blob)
+    fields, matches = request_metadata(payload, components)
+    common, common_matches = request_metadata(asset, components)
+    if (not 0 <= parent <= 0xffff or fields.get(0x88B29102) != parent.to_bytes(2, "big")
+            or fields.get(0x88B29101) != b"ROSE" or fields.get(0x88B29103) != b"Rap"):
+        raise ValueError("IM4M component, prefix or parent mismatch")
+    if matches != dict.fromkeys(components, True):
+        raise ValueError("IM4M measurements do not identify the selected stock components")
+    # Identity belongs to this payload. Never combine fields from different
+    # scopes or reinterpret an ECIDData blob, nonce hash, or response as a request.
+    if (data_size or common_matches or any(tag >> 8 == 0x88B291 for tag in common)
+            or fields.keys() & {0x88B29125, 0x88B29126, 0x88B29130, 0x88B29135}):
+        raise ValueError("unsupported IM4M request profile")
+    ecid = fields.get(0x88B29106, b"")
+    nonce = fields.get(0x88B29107, b"")
+    if len(ecid) != 8 or not any(ecid) or not any(nonce):
+        raise ValueError("missing numeric ECID or original nonce")
+    device = {"Rap,ECID": int.from_bytes(ecid, "big"), "Rap,Nonce": nonce}
+    # CoreUARP 25G76 stores these metadata integers as big-endian uint32.
+    optional = {0x88B29104: "BoardID", 0x88B29105: "ChipID", 0x88B29109: "SecurityDomain",
+                0x88B2910A: "SecurityMode", 0x88B2910B: "ProductionMode"}
+    for tag, name in optional.items():
+        if tag not in fields:
+            continue
+        raw = fields[tag]
+        if len(raw) != 4:
+            raise ValueError("invalid personalization integer width")
+        value = int.from_bytes(raw, "big")
+        if PARAMETERS[name] is bool:
+            if value not in (0, 1):
+                raise ValueError("invalid personalization boolean")
+            value = bool(value)
+        device["Rap," + name] = value
+    return device
 
 
 # A type inventory of the fields copied by libtatsu's Rose-specific builder.
@@ -220,19 +272,26 @@ class UniqueKeys(dict):
         super().__setitem__(key, value)
 
 
-def prepare_rap(archive, device_file, builder, output):
+def prepare_rap(archive, device_file, builder, output, parent=None):
     """Prepare a private request from the pinned case ZIP and a decoded device plist."""
     _, _, components = inspect("A3122", archive)
     with device_file.open("rb") as stream:
         raw = stream.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024:
         raise ValueError("parameter dictionary exceeds 1 MiB")
-    try:
-        device = plistlib.loads(raw, dict_type=UniqueKeys)
-        fields = field_inventory(device)
-    except Exception as exc:
-        # A plist parser can include the actual field value in its exception.
-        raise ValueError("invalid device parameter dictionary") from exc
+    if parent is not None:
+        device = im4m_device_parameters(raw, components, parent)
+    else:
+        try:
+            device = plistlib.loads(raw, dict_type=UniqueKeys)
+        except Exception as exc:
+            # A plist parser can include the actual field value in its exception.
+            raise ValueError("invalid device parameter dictionary") from exc
+    return build_rap_request(components, device, builder, output)
+
+
+def build_rap_request(components, device, builder, output):
+    fields = field_inventory(device)
     selected = {}
     for key, state in fields.items():
         if key == "Rap,NonceHash" or state == "absent":
@@ -286,7 +345,8 @@ def main():
     fields.add_argument("plist", type=Path)
     prepare = commands.add_parser("prepare-rap", help="build a private A3122 9B47 TSS request offline")
     prepare.add_argument("archive", type=Path)
-    prepare.add_argument("device_plist", type=Path)
+    prepare.add_argument("device_input", type=Path, help="decoded Rap plist, or a received IM4M body with --im4m-parent")
+    prepare.add_argument("--im4m-parent", type=int, help="expected parent firmware asset ID for a saved IM4M body")
     prepare.add_argument("output", type=Path, help="new file, mode 0600")
     prepare.add_argument("--builder", type=Path, required=True, help="trusted local Rose builder")
     args = parser.parse_args()
@@ -304,7 +364,7 @@ def main():
             (args.new_directory / (name + ".plist")).write_bytes(plistlib.dumps(obj))
         report = {"model": args.model, "components": sorted(components)}
     elif args.action == "prepare-rap":
-        report = prepare_rap(args.archive, args.device_plist, args.builder, args.output)
+        report = prepare_rap(args.archive, args.device_input, args.builder, args.output, args.im4m_parent)
     elif args.action == "request-asset":
         _, _, components = inspect(args.model, args.archive)
         with args.asset.open("rb") as stream:

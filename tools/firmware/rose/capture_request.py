@@ -6,10 +6,12 @@ are retained in memory. The program opens no accessory or network transport.
 """
 import argparse
 import json
+import os
+import stat
 import subprocess
 from pathlib import Path
 
-from package import CATALOG, inspect, request_inventory
+from package import CATALOG, build_rap_request, im4m_device_parameters, inspect, request_inventory
 
 MAX_BYTES = 1 << 20
 
@@ -31,13 +33,19 @@ class Capture:
             if self.descriptor is not None:
                 raise ValueError("session ended during the selected asset")
             return
-        if route != self.endpoint or event.get("asset") != self.asset:
+        if route != self.endpoint:
             return
-
-        incoming = event["direction"] == "rx"
+        incoming = event.get("direction") == "rx"
+        asset = event.get("asset")
+        if self.descriptor is not None and incoming and kind == "rescind" and asset in (self.asset, 0xffff):
+            raise ValueError("accessory withdrew the selected asset")
+        if asset != self.asset:
+            return
         if incoming and kind == "offer":
             if self.descriptor is not None:
-                raise ValueError("selected asset ID offered again; start a fresh trace")
+                if self.descriptor != wire[-30:]:
+                    raise ValueError("selected asset ID reused with a different descriptor")
+                return  # A repeated offer preserves all previously received ranges.
             # Metrics, crash logs and ordinary firmware have other purposes.
             # The offer tag can differ from the IM4M payload tag inside.
             descriptor = wire[-30:]
@@ -55,8 +63,6 @@ class Capture:
             if wire[-30:] != self.descriptor:
                 raise ValueError("descriptor echo differs from the selected offer")
             self.acked = True
-        elif incoming and kind == "rescind":
-            raise ValueError("accessory withdrew the selected asset")
         elif self.acked and not incoming and kind == "range-request":
             self.pending = event["offset"], event["requested"]
         elif self.acked and incoming and kind == "range-response":
@@ -87,17 +93,19 @@ class Capture:
 
 
 def capture_file(binary, path, capture):
-    # Independent file positions keep each validated JSON event associated
-    # with its exact original frame. No raw frames are copied to another file.
-    if not path.is_file():
-        raise ValueError("the offline replay requires a regular trace file")
-    with path.open("rb") as source, path.open("rb") as frames:
-        with subprocess.Popen([binary, "firmware", "replay-rose"], stdin=source,
+    # Give the decoder precisely the bytes used for reconstruction. Opening
+    # the path twice could pair a validated event with a different frame.
+    with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as frames:
+        if not stat.S_ISREG(os.fstat(frames.fileno()).st_mode):
+            raise ValueError("the offline replay requires a regular trace file")
+        with subprocess.Popen([binary, "firmware", "replay-rose"], stdin=subprocess.PIPE,
                               stdout=subprocess.PIPE) as replay:
             try:
                 for raw in iter(lambda: frames.readline(131100), b""):
                     if len(raw) >= 131100:
                         raise ValueError("oversized trace line")
+                    replay.stdin.write(raw if raw.endswith(b"\n") else raw + b"\n")
+                    replay.stdin.flush()
                     line = raw.strip()
                     if not line or line.startswith(b"#"):
                         continue
@@ -109,12 +117,12 @@ def capture_file(binary, path, capture):
                     complete = capture.observe(event, wire)
                     if complete is not None:
                         return complete
+                replay.stdin.close()
                 if replay.wait():
                     raise ValueError("Rust replay rejected the trace")
                 raise ValueError(f"incomplete selected asset ({capture.covered} unique bytes)")
             finally:
-                # The input may contain a long transfer after the chosen asset.
-                # Stop the local replay even if it is blocked writing to its pipe.
+                # The caller only needs frames up to the completed body.
                 if replay.poll() is None:
                     replay.terminate()
 
@@ -127,17 +135,29 @@ def main():
     parser.add_argument("endpoint", choices=("primary", "1", "2"))
     parser.add_argument("asset_id", type=int)
     parser.add_argument("trace", type=Path)
+    parser.add_argument("--prepare-rap", type=Path, metavar="OUTPUT", help="create a private offline TSS request")
+    parser.add_argument("--builder", type=Path, help="trusted local Rose builder for --prepare-rap")
+    parser.add_argument("--parent-asset", type=int, help="firmware asset ID in the selected session")
     args = parser.parse_args()
     endpoint = None if args.endpoint == "primary" else int(args.endpoint)
     if (args.model == "A3122") != (endpoint == 1) or not 0 <= args.asset_id <= 65535:
         parser.error("select an endpoint consistent with the model and a 16-bit asset ID")
+    if any(v is not None for v in (args.prepare_rap, args.builder, args.parent_asset)):
+        if (endpoint != 1 or args.prepare_rap is None or args.builder is None
+                or args.parent_asset is None or not 0 <= args.parent_asset <= 0xffff):
+            parser.error("--prepare-rap requires the case route, --builder and a 16-bit --parent-asset")
     _, _, components = inspect(args.model, args.archive)
     data = capture_file(args.calvados.resolve(), args.trace, Capture(endpoint, args.asset_id))
-    print(json.dumps(request_inventory(data, components), indent=2, sort_keys=True))
+    if args.prepare_rap is None:
+        report = request_inventory(data, components)
+    else:
+        device = im4m_device_parameters(data, components, args.parent_asset)
+        report = build_rap_request(components, device, args.builder, args.prepare_rap)
+    print(json.dumps(report, indent=2, sort_keys=True))
 
 
 if __name__ == "__main__":
     try:
         main()
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
         raise SystemExit(str(exc)) from None

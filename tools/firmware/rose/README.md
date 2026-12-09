@@ -57,9 +57,49 @@ Signature verification and checking the ticket against the case's identity,
 challenge and component measurements are separate from parsing the envelope.
 The offline fixture uses an opaque test marker and supplies no signing key.
 
-A genuine A3122 request with decodable device fields, a usable ticket for
-that session, and a verified UARP encoding for returning it to the case are
-still missing from the case update path.
+### Replay a case-originated IM4M body
+
+For a saved body, supply its parent firmware asset ID as observed in the same
+case session. For example, a firmware offer with ID 1 uses the commands below.
+
+```sh
+python3 tools/firmware/rose/package.py prepare-rap A3122-9B47.zip case-request.uarp \
+  private-request.plist --im4m-parent 1 --builder ./calvados-rose-builder
+calvados firmware replay-rap-reply case-request.uarp saved-tss-response 1
+```
+
+A complete capture can also supply the body directly. For example, if the
+case on endpoint 1 offered incoming asset 9 during firmware offer 1, use:
+
+```sh
+python3 tools/firmware/rose/capture_request.py /path/to/calvados A3122 A3122-9B47.zip \
+  1 9 session.trace --parent-asset 1 --prepare-rap private-request.plist \
+  --builder ./calvados-rose-builder
+```
+
+The supported request contains a single IM4M payload with metadata for
+ROSE and the plain Rap prefix. Request preparation checks the parent ID
+against the session and compares all three measurements with the pinned archive. It decodes the
+numeric ECID and original nonce in the payload's own scope. The optional
+board ID, chip ID, security domain and mode flags retain their native types.
+Unknown request layouts, variant ticket keys and hash-only requests need
+separate evidence before they can be handled.
+
+The field mapping comes from the arm64e CoreUARP in macOS build 25G76.
+The numeric ECID class returns type `0x88B29106` and decodes eight bytes in
+network order. The Nonce and NonceHash classes return `0x88B29107` and
+`0x88B29108` respectively. The relevant class methods begin at addresses
+`0x19fd1028c`, `0x19fd0fe68` and `0x19fd10c0c` in that build.
+
+In the same framework, `processTssResponse:` assigns the selected ticket
+to the data of the corresponding payload in the original dynamic asset.
+`prepareDynamicAsset:error:` serializes the result. The reply replay checks
+that operation in memory for a contiguous, unpadded v3 template with an
+initially empty payload data section. An in-memory accessory echoes the
+offer, pulls the result in ranges, and compares the reassembled bytes. The
+command reports the ticket and response sizes. Establishing ticket authenticity, device binding and acceptance
+by a physical A3122 requires additional evidence. The signing service and
+hardware are outside the replay.
 
 ## Individual checks
 
@@ -110,7 +150,7 @@ python3 tools/firmware/rose/package.py fields local-rap-parameters.plist
 * **Reassembly from an existing capture.** If the normal controller already
   pulled the asset, run `python3 tools/firmware/rose/capture_request.py /path/to/calvados A3122 A3122.zip 1 ASSET_ID session.trace`.
   Use the ID of the incoming dynamic offer. The input is a local regular file
-  in replay format. The tool reads it twice, passes it through the Rust decoder,
+  in replay format. The tool passes each frame through the Rust decoder,
   checks direction, endpoint, exact descriptor echo and corresponding ranges,
   and assembles the bytes only in memory. It rejects conflicting retries and
   incomplete transfers, and prints the request inventory described above.

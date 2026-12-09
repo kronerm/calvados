@@ -43,6 +43,19 @@ class AccessoryAsset(unittest.TestCase):
         self.assertIsNone(self.cap.observe(reply, bytes(100)))
         self.assertEqual(self.cap.covered, 0)
 
+    def test_exact_reoffer_preserves_pending_range_and_wildcard_ends_capture(self):
+        self.start()
+        self.assertIsNone(self.chunk(0, b"a" * 50))
+        request = dict(self.offer, event="range-request", direction="tx", offset=50, requested=50)
+        self.cap.observe(request, b"")
+        self.cap.observe(self.offer, self.desc)
+        reply = dict(request, event="range-response", direction="rx", actual=50, status=0)
+        self.assertEqual(self.cap.observe(reply, b"b" * 50), b"a" * 50 + b"b" * 50)
+        with self.assertRaisesRegex(ValueError, "different descriptor"):
+            self.cap.observe(self.offer, self.desc[:-1] + b"X")
+        with self.assertRaisesRegex(ValueError, "withdrew"):
+            self.cap.observe(dict(self.offer, event="rescind", asset=0xffff), b"")
+
     def test_exclude_metrics_and_require_exact_echo(self):
         self.cap.observe(self.offer, b"MTIC" + bytes(26))
         self.assertIsNone(self.cap.descriptor)

@@ -82,8 +82,14 @@ response. The optional Apple-archive replay above checks the same two orders
 using the first 206 ROSE bytes from the pinned 9B47 case ZIP. Both schedules
 and the incoming offer are synthetic. The Linux and Android engines only
 report the ID and length of a tagged case offer outside a case transfer.
-An untagged offer requires inspecting the asset body to identify its payload.
-Obtaining a signed Rap ticket is a separate step.
+The per-session Rust receiver can pull one bounded range at a time from
+an explicitly tagged case offer. It continues at the actual byte count
+returned, discards partial data on withdrawal or link reset, and delivers
+the complete body once. An untagged descriptor alone leaves the payload
+type unknown. The [IM4M body replay](../tools/firmware/rose/README.md#replay-a-case-originated-im4m-body)
+covers decoding a supported request and reconstructing the controller's reply
+in memory. The actual request layout, ticket binding and order relative to
+the first ROSE response remain unverified on A3122 hardware.
 
 ### Hardware observations
 

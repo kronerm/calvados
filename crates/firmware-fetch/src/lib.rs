@@ -14,7 +14,7 @@ use protocol::superbinary::Package;
 
 mod catalog;
 mod rap;
-pub use rap::read_rap_ticket;
+pub use rap::{RapReplay, read_rap_ticket, replay_rap_reply};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const TIMEOUT: Duration = Duration::from_secs(30);
