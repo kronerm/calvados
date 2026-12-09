@@ -29,7 +29,7 @@ are a tap away.
 
 | | Minimum | Tested with |
 |---|---|---|
-| AirPods | AirPods Pro 2 (other AACP AirPods may work) | AirPods Pro 2 (USB-C) |
+| AirPods | AirPods Pro 2 (other AACP AirPods may work) | AirPods Pro 2 (USB-C), plus [earbud firmware updates](#updating-the-airpods-firmware) on Pro 3 |
 | Android | 12, with an Xposed framework on libxposed API 101 ([Vector] 2.1+) | 16 and 17 (Pixel 9) |
 | BlueZ | 5.60 | 5.87 |
 | PipeWire | 0.3 | 1.6.8 |
@@ -192,9 +192,8 @@ Apple's A3064 earbud catalog. The A3122 charging case has its own package.
 
 On AirPods Pro 2 (USB-C), the earbud package also contains case firmware.
 Calvados offers the earbud image only. A case on firmware before 9.0 can
-be updated only by an iPhone or Mac that has the AirPods in Find My; from
-9.0 on it can be
-reached through the buds, which calvados doesn't do yet. To see the
+be updated only by an iPhone or Mac that has the AirPods in Find My. From
+9.0 on it can be reached through the buds, which calvados doesn't do yet. To see the
 case's version, plug it into a computer: `lsusb -v -d 05ac:139e | grep
 bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 (7.1 to 8.1).
