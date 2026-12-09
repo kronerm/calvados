@@ -47,7 +47,9 @@ enum Sent {
     AssetAvailable = 0x05,
     DataResponse = 0x07,
     Rescind = 0x0C,
+    AssetAvailableAck = 0x0D,
     ProcessingAck = 0x0F,
+    RescindAck = 0x10,
     DownstreamAddedAck = 0x18,
     DownstreamRelay = 0x1B,
 }

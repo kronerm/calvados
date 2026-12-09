@@ -63,6 +63,26 @@ session cannot resume by replaying the old request. Integrators must discard
 the session on timeout, primary switch or link loss. The Linux preflight
 and sender both check the archive's ticket requirements before an offer.
 
+### Case-originated IM4M offers
+
+A case can act as the source of a dynamic asset during the same session in
+which the host serves firmware. The two directions have their own asset IDs.
+For a single-payload dynamic descriptor tagged `IM4M`, the case receiver
+returns an Asset Available acknowledgement (0x0d) that echoes all 30
+descriptor bytes. It retains the descriptor independently of firmware
+progress. An identical offer is acknowledged again. A different offer
+cannot replace the pending one until withdrawal or the end of the session.
+
+The protocol tests exercise this exchange on either side of a 206-byte ROSE
+response. The optional Apple-archive replay above checks the same two orders
+using the first 206 ROSE bytes from the pinned 9B47 case ZIP. Both schedules
+and the incoming offer are synthetic. The Linux and Android engines only
+report the ID and length of a tagged case offer outside a case transfer.
+An untagged offer requires inspecting the asset body to identify its payload.
+Obtaining a signed Rap ticket is a separate step.
+
+### Hardware observations
+
 A later experimental host offered the original 9B47 descriptor over protocol
 5. The A3122 echoed the offer and pulled 102,464 bytes of BAPP and 402,712
 bytes of NERF. After requesting ROSE metadata it requested 206 bytes at

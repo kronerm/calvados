@@ -16,7 +16,9 @@ tools/firmware/rose/run-offline.sh /path/to/A3122-9B47.zip /path/to/A3064-9B47.z
 The runner pins both compressed archives by size and SHA-256, checks their
 three measured ROSE entries against their table contents, exercises the
 native libtatsu Rose builder for each model, runs the Rust workspace tests,
-and replays the case archive in memory through the range server. It also
+and replays the case archive in memory through the range server. The Rust
+fixture interleaves a synthetic `IM4M` offer with the first 206 ROSE bytes
+from that archive in both orders and checks the client's replies. It also
 replays a historical case descriptor and a **synthetic** transcript
 at the offset of the last observed case pull. An additional synthetic test
 reassembles a device-originated request for the case and both earbud routes,

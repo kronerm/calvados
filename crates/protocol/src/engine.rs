@@ -1683,6 +1683,18 @@ impl Engine {
                 downstream,
                 message,
             }) => {
+                if downstream == uarp::CASE
+                    && let Some(offer) = uarp::case_transfer::Im4mOffer::parse_inner(message)
+                {
+                    // This engine observes the case. Only the owner of a case
+                    // transfer can acknowledge its offers.
+                    tracing::info!(
+                        asset = offer.asset(),
+                        length = offer.length(),
+                        "UARP: case offered IM4M"
+                    );
+                    return Vec::new();
+                }
                 let received = Received::parse(message);
                 match received {
                     Some(Received::VersionResponse { status, version })
@@ -3258,6 +3270,23 @@ mod tests {
                 e.update_status(),
                 Some(UpdateStatus::Failed(Failure::Cancelled))
             );
+        }
+
+        #[test]
+        fn a_case_im4m_offer_is_passive_during_an_earbud_update() {
+            let mut e = ready();
+            running(&mut e);
+            let inner = [
+                &[0, 5, 0, 30, 0, 17][..], // Asset Available
+                b"IM4M",
+                &[0, 2, 0, 1], // dynamic asset, same ID as the earbud update
+                &[0; 16],
+                &[0, 0, 4, 0, 0, 1], // 1024 bytes in one payload
+            ]
+            .concat();
+            let relay = [&uarp::CASE.to_be_bytes()[..], &inner].concat();
+            assert!(from_pods(&mut e, 0x1b, &relay, later()).is_empty());
+            assert_eq!(e.update_status(), Some(UpdateStatus::Offered));
         }
 
         #[test]

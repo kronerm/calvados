@@ -344,6 +344,11 @@ pub(crate) mod tests {
 
     /// The same with `ftab` as FTAB's data.
     pub(crate) fn package_bytes_with(ftab: &[u8]) -> Vec<u8> {
+        package_bytes_with_payload(b"AUCH", AUCH_DATA, ftab)
+    }
+
+    /// A synthetic first payload followed by an FTAB with a valid digest.
+    pub(crate) fn package_bytes_with_payload(tag: &[u8; 4], data: &[u8], ftab: &[u8]) -> Vec<u8> {
         let payloads = 2u32;
         let headers_at = HEADER_LEN;
         let metadata_at = headers_at + payloads * PAYLOAD_HEADER_LEN;
@@ -357,8 +362,8 @@ pub(crate) mod tests {
         ]
         .concat();
         let metadata_len = ftab_metadata.len() as u32;
-        let auch_at = metadata_at + metadata_len;
-        let ftab_at = auch_at + AUCH_DATA.len() as u32;
+        let data_at = metadata_at + metadata_len;
+        let ftab_at = data_at + data.len() as u32;
         let length = ftab_at + ftab.len() as u32;
         let be = |words: &[u32]| {
             words
@@ -391,10 +396,10 @@ pub(crate) mod tests {
             ]),
             be(&[payloads * PAYLOAD_HEADER_LEN]),
             payload(
-                b"AUCH",
+                tag,
                 [0, 0, 3, 3],
                 [metadata_at, 0],
-                [auch_at, AUCH_DATA.len() as u32],
+                [data_at, data.len() as u32],
             ),
             payload(
                 b"FTAB",
@@ -403,7 +408,7 @@ pub(crate) mod tests {
                 [ftab_at, ftab.len() as u32],
             ),
             ftab_metadata,
-            AUCH_DATA.to_vec(),
+            data.to_vec(),
             ftab.to_vec(),
             TRAILER.to_vec(),
         ]

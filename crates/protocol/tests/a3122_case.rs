@@ -68,6 +68,66 @@ fn request(id: u16, asset: u16, offset: u32, length: u16) -> Vec<u8> {
     .concat()
 }
 
+// Exercise the two directions with Apple's bytes and a synthetic incoming
+// descriptor. The in-memory peers share an asset ID to test directionality.
+fn check_im4m_order(package: &Package, relay: &CaseRelay<'_>) {
+    use protocol::uarp::case_transfer::Im4mReceiver;
+    const OFFSET: u32 = 15_758_161;
+    const LENGTH: u16 = 206;
+    let prefix = package.read(OFFSET, LENGTH).unwrap();
+    assert_eq!(
+        hex::encode(Sha256::digest(prefix)),
+        "3da823b1d8e769721cb50136f0ae4710c120c5b8720ed0c03b76f9606d9c3039"
+    );
+
+    let descriptor = [
+        &b"IM4M"[..],
+        &[0, 2],
+        &ASSET.to_be_bytes(),
+        &[0; 16],
+        &1024u32.to_be_bytes(),
+        &1u16.to_be_bytes(),
+    ]
+    .concat();
+    for (order, offer_first) in [("before", true), ("after", false)] {
+        let mut receiver = Im4mReceiver::default();
+        for (seq, is_offer) in (1u16..).zip([offer_first, !offer_first]) {
+            let inner = if is_offer {
+                [&[0, 5, 0, 30][..], &seq.to_be_bytes(), &descriptor].concat()
+            } else {
+                request(seq, ASSET, OFFSET, LENGTH)
+            };
+            let packet = wrap(&inner, CASE, seq + 10);
+            let id = seq + 20;
+            let outer_id = id + 50;
+            let response = receiver
+                .receive_inner(case_message(&packet).unwrap(), id)
+                .map(|ack| wrap(&ack, CASE, outer_id))
+                .or_else(|| relay.data_reply(&packet, id, outer_id))
+                .expect("each incoming message requires its own reply");
+            let expected = if is_offer {
+                [&[0, 13, 0, 30][..], &id.to_be_bytes(), &descriptor].concat()
+            } else {
+                assert_eq!(receiver.pending().is_some(), offer_first);
+                Message::DataResponse {
+                    status: 0,
+                    asset: ASSET,
+                    offset: OFFSET,
+                    requested: LENGTH,
+                    data: prefix,
+                }
+                .encode(id)
+            };
+            assert_eq!(response, wrap(&expected, CASE, outer_id));
+        }
+        let pending = receiver.pending().expect("IM4M must remain pending");
+        assert_eq!((pending.asset(), pending.length()), (ASSET, 1024));
+        println!(
+            "A3122 9B47 offline: IM4M {order} ROSE; descriptor echoed, {LENGTH} stock bytes verified at {OFFSET}"
+        );
+    }
+}
+
 #[test]
 #[ignore = "set A3122_9B47_ZIP to the unmodified Apple case archive"]
 fn replay_real_case_archive() {
@@ -110,6 +170,7 @@ fn replay_real_case_archive() {
     assert_eq!(payloads, 19);
     assert_eq!(length, 17_881_231);
     let relay = CaseRelay::new(&package, ASSET, INNER_MTU as u16).unwrap();
+    check_im4m_order(&package, &relay);
     let end = usize::try_from(length).unwrap();
     let mut offset = 0usize;
     let mut responses = 0u32;
