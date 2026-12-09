@@ -13,6 +13,8 @@ use protocol::firmware::{BuildId, Release};
 use protocol::superbinary::Package;
 
 mod catalog;
+mod rap;
+pub use rap::read_rap_ticket;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const TIMEOUT: Duration = Duration::from_secs(30);

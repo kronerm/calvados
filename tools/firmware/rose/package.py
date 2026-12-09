@@ -3,8 +3,11 @@ import argparse
 import hashlib
 import io
 import json
+import os
 import plistlib
 import struct
+import subprocess
+import tempfile
 import zipfile
 from pathlib import Path
 
@@ -189,7 +192,7 @@ PARAMETERS = {
 
 
 def field_inventory(parameters):
-    if type(parameters) is not dict:
+    if not isinstance(parameters, dict):
         raise ValueError("expected a top-level Rap parameter dictionary")
     report = {}
     for name, expected in PARAMETERS.items():
@@ -209,6 +212,62 @@ def field_inventory(parameters):
     return report
 
 
+class UniqueKeys(dict):
+    """plistlib uses this factory for both XML and binary dictionaries."""
+    def __setitem__(self, key, value):
+        if key in self:
+            raise ValueError("duplicate plist key")
+        super().__setitem__(key, value)
+
+
+def prepare_rap(archive, device_file, builder, output):
+    """Prepare a private request from the pinned case ZIP and a decoded device plist."""
+    _, _, components = inspect("A3122", archive)
+    with device_file.open("rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+    if len(raw) > 1024 * 1024:
+        raise ValueError("parameter dictionary exceeds 1 MiB")
+    try:
+        device = plistlib.loads(raw, dict_type=UniqueKeys)
+        fields = field_inventory(device)
+    except Exception as exc:
+        # A plist parser can include the actual field value in its exception.
+        raise ValueError("invalid device parameter dictionary") from exc
+    selected = {}
+    for key, state in fields.items():
+        if key == "Rap,NonceHash" or state == "absent":
+            continue
+        if state in ("wrong-type", "out-of-range") or state == {"bytes": 0}:
+            raise ValueError("invalid device field")
+        selected[key] = device[key]
+    if not selected.get("Rap,ECID") or not selected.get("Rap,Nonce"):
+        raise ValueError("a device ECID and nonce are required")
+
+    # Canonicalize bounded integers before letting libplist read the values.
+    # Publish only a complete file. Linking never replaces an existing request,
+    # even if another run creates the destination while the builder is running.
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
+        tmp = Path(tmp)
+        measurements = tmp / "measurements.plist"
+        params = tmp / "device.bplist"
+        measurements.write_bytes(plistlib.dumps(components))
+        params.write_bytes(plistlib.dumps(selected, fmt=plistlib.FMT_BINARY))
+        built = subprocess.run([builder.resolve(), "--device-request", measurements, params],
+                               capture_output=True, timeout=15)
+        if built.returncode or not built.stdout:
+            raise ValueError("native Rose builder failed")
+        request = plistlib.loads(built.stdout)
+        if (request.get("@Rap,Ticket") is not True or
+                {k: v for k, v in request.items() if k.startswith("Rap,")} != components | selected):
+            raise ValueError("native request differs from the selected inputs")
+        private = tmp / "request.plist"
+        with open(os.open(private, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
+            stream.write(built.stdout)
+        os.link(private, output)
+    return {"model": "A3122", "build": "9B47", "components": len(components),
+            "device_fields": sorted(selected), "submitted": False}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -225,6 +284,11 @@ def main():
     request.add_argument("asset", type=Path)
     fields = commands.add_parser("fields", help="inventory a local Rap parameter dictionary without printing values")
     fields.add_argument("plist", type=Path)
+    prepare = commands.add_parser("prepare-rap", help="build a private A3122 9B47 TSS request offline")
+    prepare.add_argument("archive", type=Path)
+    prepare.add_argument("device_plist", type=Path)
+    prepare.add_argument("output", type=Path, help="new file, mode 0600")
+    prepare.add_argument("--builder", type=Path, required=True, help="trusted local Rose builder")
     args = parser.parse_args()
     if args.action == "compare":
         case = inspect("A3122", args.case_zip)[0]
@@ -239,6 +303,8 @@ def main():
         for name, obj in (("apple-identity", identity), ("measured-components", components)):
             (args.new_directory / (name + ".plist")).write_bytes(plistlib.dumps(obj))
         report = {"model": args.model, "components": sorted(components)}
+    elif args.action == "prepare-rap":
+        report = prepare_rap(args.archive, args.device_plist, args.builder, args.output)
     elif args.action == "request-asset":
         _, _, components = inspect(args.model, args.archive)
         with args.asset.open("rb") as stream:
@@ -258,5 +324,5 @@ def main():
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, KeyError, struct.error, zipfile.BadZipFile, plistlib.InvalidFileException) as exc:
+    except (OSError, ValueError, KeyError, struct.error, zipfile.BadZipFile, plistlib.InvalidFileException, subprocess.TimeoutExpired) as exc:
         raise SystemExit(f"inspection failed ({type(exc).__name__}): check input format and catalog") from None

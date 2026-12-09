@@ -33,6 +33,7 @@ usage: calvados                      run the daemon
        calvados firmware update     update the AirPods to the latest release
        calvados firmware cancel     stop an update
        calvados firmware replay-rose     summarize UARP messages from stdin offline
+       calvados firmware inspect-rap-response FILE   inspect a saved TSS response offline
        calvados firmware check-case-9b47 ZIP   check the A3122 archive offline
        calvados firmware try-probe-case
                                     ask the case its version through a bud
@@ -91,6 +92,26 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     if args == ["firmware", "replay-rose"] {
         return crate::rose_trace::replay(std::io::stdin().lock(), std::io::stdout().lock());
+    }
+    if args.starts_with(&["firmware", "inspect-rap-response"]) {
+        let ["firmware", "inspect-rap-response", path] = args[..] else {
+            anyhow::bail!("usage: calvados firmware inspect-rap-response FILE");
+        };
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let input = std::fs::File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        anyhow::ensure!(
+            input.metadata()?.is_file(),
+            "expected a saved response file"
+        );
+        let ticket = firmware_fetch::read_rap_ticket(input)?;
+        println!(
+            "Rap,Ticket: {} bytes (signature and device binding unverified)",
+            ticket.len()
+        );
+        return Ok(());
     }
     if let ["firmware", "check-case-9b47", path] = args[..] {
         let package = firmware_fetch::a3122_9b47_archive(std::path::Path::new(path))?;

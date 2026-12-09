@@ -84,3 +84,4 @@ print(path)
 PY
 )
 python3 -B "$here/check_capture.py" "$binary" "$case_zip" "$buds_zip"
+python3 -B "$here/check_rap_exchange.py" "$scratch/builder" "$binary" "$case_zip" "$buds_zip"

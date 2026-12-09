@@ -2,7 +2,73 @@
 import argparse
 import plistlib
 import subprocess
+import tempfile
 from pathlib import Path
+
+
+def check_device_request(binary, measured, components):
+    # An unsigned value above INT64_MAX and explicit false booleans must
+    # survive both binary plist decoding and libtatsu's typed copy helpers.
+    device = {"Rap,BoardID": 3, "Rap,ChipID": 7, "Rap,ECID": (1 << 63) + 1,
+              "Rap,Nonce": b"synthetic-challenge", "Rap,ProductionMode": False,
+              "Rap,SecurityDomain": 1, "Rap,SecurityMode": True,
+              "Rap,FdrRootCaDigest": bytes(range(48))}
+    ignored = {"Rap,NonceHash": b"hash-only", "@Rap,Ticket": False,
+               "Rap,RTKitOS": {"Digest": b"wrong"}, "Unknown": "private-marker"}
+    with tempfile.TemporaryDirectory() as tmp:
+        params = Path(tmp) / "device.plist"
+        command = [binary, "--device-request", measured, params]
+
+        def run(fields):
+            params.write_bytes(plistlib.dumps(fields, fmt=plistlib.FMT_BINARY))
+            return subprocess.run(command, capture_output=True, timeout=5)
+
+        result = run(device | ignored)
+        result.check_returncode()
+        doc = plistlib.loads(result.stdout)
+        expected = components | device
+        copied = {k: v for k, v in doc.items() if k.startswith("Rap,")}
+        if (copied != expected or any(type(copied[k]) is not type(v) for k, v in expected.items())
+                or doc.get("@Rap,Ticket") is not True or "Unknown" in doc or result.stderr):
+            raise ValueError("device request did not preserve the selected fields")
+
+        nonce = {"Rap,Nonce": device["Rap,Nonce"]}
+        ecid = {"Rap,ECID": device["Rap,ECID"]}
+        invalid = [ecid, nonce, ecid | {"Rap,NonceHash": b"hash-only"},
+                   nonce | {"Rap,ECID": 0}, nonce | {"Rap,ECID": -1},
+                   nonce | {"Rap,ECID": True}, ecid | {"Rap,Nonce": b""},
+                   ecid | {"Rap,Nonce": "private-marker"}, device | {"Rap,SecurityMode": 1},
+                   device | {"Rap,SecurityDomain": -1}, device | {"Rap,FdrRootCaDigest": b""}]
+        for fields in invalid:
+            result = run(fields)
+            if (not result.returncode or result.stdout
+                    or result.stderr != b"invalid Rose components or device parameters\n"):
+                raise ValueError("invalid input accepted or unredacted diagnostic")
+
+        # Only the canonical device plist from the checked frontend belongs
+        # on this internal interface. The old manifest modes also accept XML.
+        for raw in [plistlib.dumps(device), b"x" * (1024 * 1024 + 1)]:
+            params.write_bytes(raw)
+            result = subprocess.run(command, capture_output=True, timeout=5)
+            if not result.returncode or result.stdout:
+                raise ValueError("unexpected device input format or size accepted")
+
+        params.write_bytes(plistlib.dumps(device, fmt=plistlib.FMT_BINARY))
+        replaced = Path(tmp) / "invalid-components.plist"
+        for manifest in [{}, components | {"Rap,ECID": 3},
+                         components | {"Rap,RTKitOS": {"Digest": b"short"}}]:
+            replaced.write_bytes(plistlib.dumps(manifest))
+            result = subprocess.run([binary, "--device-request", replaced, params],
+                                    capture_output=True, timeout=5)
+            if not result.returncode or result.stdout:
+                raise ValueError("invalid Rose measurements accepted")
+
+        output = Path(tmp) / "should-stay-empty"
+        with output.open("wb") as stream:
+            result = subprocess.run(command, stdout=stream, stderr=subprocess.PIPE, timeout=5)
+        if not result.returncode or output.stat().st_size:
+            raise ValueError("private request emitted without a pipe")
+        print("Native Rose request with synthetic device fields passed; invalid inputs rejected")
 
 
 def check(binary, directory):
@@ -16,6 +82,8 @@ def check(binary, directory):
         if request.get("@Rap,Ticket") is not True or actual != components:
             raise ValueError(f"{name}: unexpected native request fields")
         print(f"{name}: {len(actual)} verified component measurements; no device fields")
+
+    check_device_request(binary, measured, expected)
 
 
 if __name__ == "__main__":

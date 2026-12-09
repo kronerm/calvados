@@ -26,7 +26,11 @@ and RTKitIOConfig. The ZIP BuildManifest has AudioAP1 entries. The Rose
 request builder in [libtatsu](https://github.com/libimobiledevice/libtatsu/blob/master/src/tss.c)
 uses Rap manifest entries and parameters including the device ECID and
 nonce. No authenticated A3122 exchange establishing how to obtain these
-parameters and deliver the returned ticket has been captured here.
+parameters and deliver the returned ticket has been captured here. The
+[offline signer tools](../tools/firmware/rose/README.md#prepare-a-rap-request-and-inspect-a-saved-response)
+prepare the host request from a decoded parameter plist and read a saved
+TSS reply. The stock-archive preflight still reports the live exchange as
+unavailable.
 
 ## Offline replay
 

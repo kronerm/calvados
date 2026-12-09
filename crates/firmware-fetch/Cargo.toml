@@ -11,7 +11,9 @@ publish.workspace = true
 [dependencies]
 anyhow = "1"
 sha2 = "0.10"
-plist = { version = "1.10", default-features = false }
+# Streaming detects duplicate ticket keys before a dictionary can overwrite them.
+# plist exposes its event API with patch-level compatibility.
+plist = { version = "~1.10", default-features = false, features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 protocol = { path = "../protocol" }
 tracing = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }

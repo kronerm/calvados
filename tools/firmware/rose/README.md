@@ -24,8 +24,42 @@ at the offset of the last observed case pull. An additional synthetic test
 reassembles a device-originated request for the case and both earbud routes,
 checks all three stock digests, and rejects incomplete traces. The runner accepts local ZIPs
 and has no download step. The native builder writes its request to a local
-pipe and calls no TSS transport. Temporary files contain public package
-inputs; the runner removes them on exit.
+pipe and calls no TSS transport. The signer replay also uses a synthetic identity, exercises success and denial,
+and checks that the exported request stays private. The runner removes its
+temporary files on exit.
+
+## Prepare a Rap request and inspect a saved response
+
+For the host side of personalization, `prepare-rap` takes the original A3122
+9B47 ZIP, a decoded device parameter plist, and a new output path. Build the
+native helper against libtatsu and libplist, then run from the repository root:
+
+```sh
+cc -std=c17 -O2 tools/firmware/rose/check_rose_builder.c -o ./calvados-rose-builder \
+  $(pkg-config --cflags --libs libtatsu-1.0 libplist-2.0)
+python3 tools/firmware/rose/package.py prepare-rap A3122-9B47.zip case-parameters.plist \
+  private-request.plist --builder ./calvados-rose-builder
+calvados firmware inspect-rap-response saved-tss-response
+```
+
+Supply the decoded Rap fields from the same case session as the request.
+The helper checks the stock ZIP against its catalog digest and gets the
+three measured components from ROSE. The device contributes the ECID and
+nonce. A nonce hash alone is insufficient. Supported optional fields retain
+their plist types. The output is a new mode-0600 file containing the private
+request. The terminal report contains field names only. The command operates
+on local inputs and does not submit the request.
+
+The response command accepts XML or binary plist data, including the body
+of a successful Apple TSS reply. It returns the byte count for the top-level
+`Rap,Ticket`. A refusal or a malformed response exits unsuccessfully.
+Signature verification and checking the ticket against the case's identity,
+challenge and component measurements are separate from parsing the envelope.
+The offline fixture uses an opaque test marker and supplies no signing key.
+
+A genuine A3122 request with decodable device fields, a usable ticket for
+that session, and a verified UARP encoding for returning it to the case are
+still missing from the case update path.
 
 ## Individual checks
 
