@@ -1,4 +1,5 @@
 """Replay the signer leg with a synthetic case identity and an in-memory TSS peer."""
+import asyncio
 import base64
 import hashlib
 import json
@@ -11,9 +12,13 @@ import sys
 import tempfile
 import zipfile
 from pathlib import Path
+from threading import Event
+from unittest.mock import patch
 
 from check_capture import fixture, request_asset, tlv
 from package import PREFIX, inspect
+from session_signer import CaseSigningSession
+from test_apple_tss import local_tss
 
 
 def simulated_tss(request, identity, components):
@@ -138,6 +143,7 @@ def check_im4m_paths(tmp, builder, client, archive, components, stock):
         before, after = (firmware, rose) if offer_first else (firmware + rose, [])
         lines = fixture(asset, 1, tag=b"IM4M", before_offer=before, after_echo=after)
         trace.write_text("\n".join(lines) + "\n")
+        asyncio.run(check_signing_session(lines, archive, builder, client, identity, components))
         built = prepared(capture)
         # Native request headers contain volatile IDs; the Rap keys above
         # are what must agree between the raw body and both trace schedules.
@@ -154,6 +160,70 @@ def check_im4m_paths(tmp, builder, client, archive, components, stock):
         order = "before" if offer_first else "after"
         print(f"A3122 offline: IM4M {order} 206 stock ROSE bytes; native request matched, reply replayed, "
               "wrong parent and TSS refusal rejected")
+
+
+async def check_signing_session(lines, archive, builder, client, identity, components):
+    # The Rust decoder supplies both endpoint and direction for the exact wire
+    # bytes. The leading fixture reset precedes the lifetime of the transfer.
+    decoded = subprocess.run([client, "firmware", "replay-rose"],
+                             input=("\n".join(lines) + "\n").encode(),
+                             capture_output=True, check=True, timeout=10)
+    frames = [(json.loads(event), bytes.fromhex(line.split(" ", 1)[1])) for line, event in
+              zip(lines[1:], decoded.stdout.splitlines()[1:], strict=True)]
+
+    def session(frames):
+        connection = CaseSigningSession(archive, 1, builder, client)
+        for event, wire in frames:
+            connection.observe(event, wire)
+        return connection
+
+    def accept(request):
+        return simulated_tss(plistlib.loads(request), identity, components)
+
+    with local_tss() as (server, cert):
+        path = "/TSS/controller?action=2"
+        server.reply = simulated_tss(identity | components | {"@Rap,Ticket": True}, identity, components)
+        with patch("apple_tss._APPLE_ROOT", cert), patch("apple_tss._ENDPOINT",
+                    f"https://127.0.0.1:{server.server_port}{path}"):
+            complete = session(frames)
+            assert await complete.obtain_response() == server.reply
+            assert await complete.obtain_response() is None
+            for unbound in (frames[1:], frames[:1] + frames[2:], frames[:-1]):
+                assert await session(unbound).obtain_response() is None
+            # Losing the parent before its echo (or after the challenge) retires the session.
+            lost = ({"event": "rescind", "endpoint": 1, "direction": "tx", "asset": 1}, b"")
+            for interrupted in ([frames[0], lost, *frames[1:]], [*frames, lost]):
+                assert await session(interrupted).obtain_response() is None
+        [(received_path, posted)] = server.requests
+        assert received_path == path and accept(posted) == server.reply
+
+    with patch("session_signer.post_request", return_value=b"STATUS=94&MESSAGE=REFUSED"):
+        try:
+            await session(frames).obtain_response()
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("TSS refusal accepted")
+
+    # Closing the originating session, even during HTTPS, invalidates the reply.
+    started, release = Event(), Event()
+
+    def delayed(request):
+        started.set()
+        if not release.wait(5):
+            raise TimeoutError("test session did not release its response")
+        return accept(request)
+
+    with patch("session_signer.post_request", side_effect=delayed):
+        current = session(frames)
+        pending = asyncio.create_task(current.obtain_response())
+        try:
+            assert await asyncio.to_thread(started.wait, 5)
+            current.observe({"event": "endpoint-removed", "child": 1}, b"")
+        finally:
+            release.set()
+        assert await pending is None
+    print("Signing callback: matched parent and complete request accepted once; stale response discarded")
 
 
 if __name__ == "__main__":

@@ -176,3 +176,31 @@ The original BuildManifest contributes zero Rap measurements; the three
 verified entries contribute three. A request flag is distinct from a
 ticket issued by Apple. The A3122 exchange establishing its device inputs,
 ticket delivery and post-install version remains open.
+
+### Rap session and HTTPS transport
+
+A Linux controller that owns a case transfer can create one
+`session_signer.CaseSigningSession` with its verified A3122 9B47 archive,
+outgoing firmware asset ID, native builder and Calvados executable. It consumes
+the decoded events and corresponding bytes of that single connection. The owner
+must close the object on cancellation, timeout, primary switch or disconnect.
+Once the case has echoed the firmware descriptor and supplied a complete
+tagged IM4M request, the async `obtain_response()` method checks the parent
+ID and all three stock ROSE measurements, then builds and submits the request
+once. A retired session discards the response. File replay commands do not call
+the signing service.
+
+The transport sends the request to the fixed HTTPS endpoint at gs.apple.com.
+It checks the host using the Apple Root CA distributed by [Apple PKI](https://www.apple.com/certificateauthority/).
+The PEM in this directory is the published Apple Inc. Root converted from DER.
+Its DER SHA-256 is `b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024`.
+This trust configuration applies only to this request. The native builder,
+curl and the Rust response parser exchange device-specific data in memory on
+Linux. The returned envelope has passed transport authentication and the Rust
+format checks. Accessory-side ticket validation and installation require a
+separate verified delivery path.
+
+The offline suite substitutes a synthetic signing peer for this callback and
+exercises curl against a private local TLS server. The stock Linux daemon does
+not start a personalized case transfer. No production Bluetooth entry point
+currently calls this helper.

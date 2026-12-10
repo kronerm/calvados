@@ -5,6 +5,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from package import rap_request_bytes
+
 
 def check_device_request(binary, measured, components):
     # An unsigned value above INT64_MAX and explicit false booleans must
@@ -31,6 +33,12 @@ def check_device_request(binary, measured, components):
         if (copied != expected or any(type(copied[k]) is not type(v) for k, v in expected.items())
                 or doc.get("@Rap,Ticket") is not True or "Unknown" in doc or result.stderr):
             raise ValueError("device request did not preserve the selected fields")
+        # Exercise the native reader on the same input via inherited memfds.
+        # libtatsu may generate new request metadata on every invocation.
+        in_memory = plistlib.loads(rap_request_bytes(components, device | ignored, binary))
+        if (in_memory.get("@Rap,Ticket") is not True or "Unknown" in in_memory or
+                {k: v for k, v in in_memory.items() if k.startswith("Rap,")} != expected):
+            raise ValueError("in-memory native request did not preserve the selected fields")
 
         nonce = {"Rap,Nonce": device["Rap,Nonce"]}
         ecid = {"Rap,ECID": device["Rap,ECID"]}

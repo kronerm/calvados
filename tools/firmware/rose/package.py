@@ -9,6 +9,7 @@ import struct
 import subprocess
 import tempfile
 import zipfile
+from contextlib import ExitStack
 from pathlib import Path
 
 # Compressed byte count and SHA-256 from the respective Apple MobileAsset catalogs.
@@ -290,7 +291,7 @@ def prepare_rap(archive, device_file, builder, output, parent=None):
     return build_rap_request(components, device, builder, output)
 
 
-def build_rap_request(components, device, builder, output):
+def _native_rap_request(components, device, builder, scratch=None):
     fields = field_inventory(device)
     selected = {}
     for key, state in fields.items():
@@ -302,29 +303,57 @@ def build_rap_request(components, device, builder, output):
     if not selected.get("Rap,ECID") or not selected.get("Rap,Nonce"):
         raise ValueError("a device ECID and nonce are required")
 
-    # Canonicalize bounded integers before letting libplist read the values.
-    # Publish only a complete file. Linking never replaces an existing request,
-    # even if another run creates the destination while the builder is running.
+    # libplist needs a canonical binary encoding of bounded device integers.
+    inputs = (("measurements.plist", plistlib.dumps(components)),
+              ("device.bplist", plistlib.dumps(selected, fmt=plistlib.FMT_BINARY)))
+    args = [builder.resolve(), "--device-request"]
+    inherited = []
+    with ExitStack() as stack:
+        for name, data in inputs:
+            if scratch is None:
+                # The native reader checks for a seekable regular file. A Linux
+                # memfd meets that contract without a named file on the host.
+                stream = stack.enter_context(os.fdopen(os.memfd_create(name), "wb"))
+                stream.write(data)
+                stream.flush()
+                inherited.append(stream.fileno())
+                args.append(f"/proc/self/fd/{stream.fileno()}")
+            else:
+                path = scratch / name
+                path.write_bytes(data)
+                args.append(path)
+        built = subprocess.run(args, pass_fds=tuple(inherited), capture_output=True, timeout=15)
+    if built.returncode or not built.stdout:
+        raise ValueError("native Rose builder failed")
+    try:
+        request = plistlib.loads(built.stdout, dict_type=UniqueKeys)
+    except Exception:
+        raise ValueError("native Rose builder returned an invalid plist") from None
+    expected = components | selected
+    if (not isinstance(request, dict) or request.get("@Rap,Ticket") is not True or
+            {k: v for k, v in request.items() if k.startswith("Rap,")} != expected or
+            any(type(request[k]) is not type(v) for k, v in selected.items())):
+        raise ValueError("native request differs from the selected inputs")
+    return built.stdout, sorted(selected)
+
+
+def rap_request_bytes(components, device, builder):
+    """Build a Rap request on Linux using anonymous file descriptors and pipes."""
+    request, _ = _native_rap_request(components, device, builder)
+    return request
+
+
+def build_rap_request(components, device, builder, output):
+    # Publish only a complete file, even if a concurrent run creates the destination.
     with tempfile.TemporaryDirectory(dir=output.parent) as tmp:
-        tmp = Path(tmp)
-        measurements = tmp / "measurements.plist"
-        params = tmp / "device.bplist"
-        measurements.write_bytes(plistlib.dumps(components))
-        params.write_bytes(plistlib.dumps(selected, fmt=plistlib.FMT_BINARY))
-        built = subprocess.run([builder.resolve(), "--device-request", measurements, params],
-                               capture_output=True, timeout=15)
-        if built.returncode or not built.stdout:
-            raise ValueError("native Rose builder failed")
-        request = plistlib.loads(built.stdout)
-        if (request.get("@Rap,Ticket") is not True or
-                {k: v for k, v in request.items() if k.startswith("Rap,")} != components | selected):
-            raise ValueError("native request differs from the selected inputs")
-        private = tmp / "request.plist"
+        scratch = Path(tmp)
+        request, fields = _native_rap_request(components, device, builder, scratch)
+        private = scratch / "request.plist"
         with open(os.open(private, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as stream:
-            stream.write(built.stdout)
+            stream.write(request)
         os.link(private, output)
     return {"model": "A3122", "build": "9B47", "components": len(components),
-            "device_fields": sorted(selected), "submitted": False}
+            "device_fields": fields, "submitted": False}
 
 
 def main():
