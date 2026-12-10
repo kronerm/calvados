@@ -194,17 +194,36 @@ bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 (7.1 to 8.1).
 
 **AirPods Pro 3 charging case (A3122).** With the earbuds on 9B47, the
-case reported 8B34 through the primary when the lid closed. Its Apple
-archive includes a ROSE payload requiring personalization. On Linux,
-`calvados firmware check-case-9b47 ZIP` checks that exact archive locally
-and reports the outstanding signing requirement before any Bluetooth
-connection. See the [A3122 hardware observations and tests](docs/a3122-case-relay.md).
-The optional `calvados daemon-rap PAIRED_BT_ADDRESS ZIP` diagnostic selects one
-paired Bluetooth peer, asks the case for its model, and follows a case update
-on that connection. It needs the Linux package's Rap helper and the exact
-A3122 9B47 ZIP. The current updater cannot initiate that case transfer, so
-the diagnostic cannot update the case or establish the order of its ROSE and
-IM4M messages on this hardware yet.
+case reported 8B34 through the primary when the lid closed. Its separate
+Apple archive includes a ROSE payload requiring a case-specific Rap ticket.
+`calvados firmware check-case-9b47 ZIP` verifies that archive offline and
+reports the requirement. `calvados daemon-rap PAIRED_BT_ADDRESS ZIP` remains a
+diagnostic that does not start a transfer.
+
+The opt-in `calvados daemon-case-9b47 PAIRED_BT_ADDRESS CASE_ZIP BUDS_ZIP`
+command uses the verified A3122 and A3064 Apple archives. With both earbuds
+seated and the case powered by USB-C, begin with the lid open. The command
+keeps the primary earbud's Bluetooth link across lid closure by offering the
+A3064 image, serving at most 10% of its original FTAB without staging it.
+Close the lid when Calvados reports the hold ready. The case then appears as
+downstream endpoint 1. Calvados checks its active version, serves the original
+A3122 firmware including all of ROSE, reads the case's IM4M challenge and
+requests a Rap ticket from Apple's signing service. After the case processes
+the ticket and stages the parent asset, the client acknowledges processing
+(`0x0F`), sends Apply Staged Assets (`0x0A`) on the same relay and checks the
+`0x0B` response. It does not offer 9B47 when the case already reports that
+version or newer. The normal earbud updater and Android do not enter this
+opt-in path.
+
+On 10 December 2026, the A3122 returned `0x0B status=0, flags=1` for Apply.
+After its spontaneous USB disconnect, an independent read-only Bluetooth
+session reported active case version **9.1.47.0**, pending version
+**0.0.0.0** and last error **0/0**. The primary earbud also reported
+**9.1.47.0**. Initial USB re-enumeration failed with `-71`; a cable replug on
+the same USB port produced a case chime but no new USB event. On a different
+USB port of the same PC, Linux later enumerated the Charging Case HID device
+(`05ac:13a1`). The cause of the earlier USB errors is unknown. See the
+[A3122 hardware observations and tests](docs/a3122-case-relay.md).
 
 ## Logs
 

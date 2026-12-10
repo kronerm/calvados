@@ -88,7 +88,16 @@ details). Only over AACP 0x4F, and only once the session has settled and
   payload count from the SuperBinary header), data responses (exactly what
   is asked, cut to 989 bytes; unknown asset or offset past the end: status
   0x11), rescind (asset 1), acks 0x0F and 0x18, and the relay 0x1B to the
-  case (downstream 1). **Never 0x0A (apply), never a solicitation.**
+  case (downstream 1). The ordinary bud updater sends no 0x0A or solicitation.
+- The A3122 relay mode sends one 0x0A to downstream 1 in the same session,
+  only after both the case's stock asset and its device-bound Rap reply report
+  fully staged. It queues the final 0x0F before 0x0A and waits for the matching
+  0x0B. Status 0 with flags 1 reports successful application; status 0 with
+  flags 3 means a restart is needed. Other values do not confirm application.
+  Even after flags 1, read the running version on the restarted case to
+  confirm installation.
+  If the relay drops before 0x0B, the outcome is unknown and the client does
+  not retry Apply on a new session.
 - The package is checked first as the pods check it (header, ranges,
   `FTAB`'s SHA-256; §4).
 - Offer unanswered for 10 s: `NoAnswer` (another host holds the
@@ -247,7 +256,8 @@ Tags 1–4 and 9 fall back to "UNKNOWN" (0x1e8370) without a callback
    The buds take only `FTAB` (update.md §3). Max per request = ep[1].
 3. Pause/resume **0x08**; rescind **0x0c**.
 4. Fully staged → **0x09** flags 1 [rkof 0x106b50], "Asset <%u> fully staged".
-5. **0x0a** apply (calvados never sends it): `FUN_000756d4` → `FUN_000bc390`
+5. **0x0a** apply (sent by Calvados only for the staged A3122 case relay,
+   not for the ordinary bud update): `FUN_000756d4` → `FUN_000bc390`
    [rkof 0xbc390]: only from transport 0x10/0x11 (`bic #1; cmp #0x10`
    [rkof 0xbc3a0]); if staged is newer than running (`FUN_000bfd5c`,
    `FUN_001082e4`) `FUN_00086b1c` (NVRAM state save, Inferred pre-reset)

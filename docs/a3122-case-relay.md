@@ -17,20 +17,24 @@ On the second closure the case answered the tag 5 query with 8.1.34.0
 
 `calvados firmware check-case-9b47 ZIP` verifies the complete A3122 ZIP
 against Apple's catalog measurement before opening it. This command works
-without a session bus, network or Bluetooth. It exits unsuccessfully if the
-case asset needs a ticket that Calvados cannot obtain and deliver.
+without a session bus, network or Bluetooth. It reports when the archive
+requires a Rap ticket; obtaining and delivering one needs a live case challenge.
 
 The 9B47 ROSE payload has metadata 0x88B29100 set to 1, prefix
 0x88B29103 set to `Rap`, and measurements for RTKitOS, SoftwareBinaryDsp1
 and RTKitIOConfig. The ZIP BuildManifest has AudioAP1 entries. The Rose
 request builder in [libtatsu](https://github.com/libimobiledevice/libtatsu/blob/master/src/tss.c)
 uses Rap manifest entries and parameters including the device ECID and
-nonce. No authenticated A3122 exchange establishing how to obtain these
-parameters and deliver the returned ticket has been captured here. The
+nonce. A later live session received an IM4M challenge after serving the
+complete original ROSE payload. Its asset metadata contained only the
+firmware parent ID; its payload metadata contained `ROSE`, `Rap`, the case's
+ECID and nonces, and three SHA-384 measurements matching the stock 9B47
+components. These private values are not included here. The
 [offline signer tools](../tools/firmware/rose/README.md#prepare-a-rap-request-and-inspect-a-saved-response)
 prepare the host request from a decoded parameter plist and read a saved
-TSS reply. The stock-archive preflight still reports the live exchange as
-unavailable.
+TSS reply. The stock-archive preflight reports that an ordinary, unsigned
+case transfer cannot proceed without a ticket; the explicitly selected Rap
+path is intended to handle that requirement during one live case session.
 
 ## Offline replay
 
@@ -38,8 +42,8 @@ The protocol crate decodes the discovery result and can build a reply to
 an asset-data request from the case. The caller supplies the IDs for the
 two UARP sessions and the inner message budget. The reply is limited by
 both that budget and the space inside the outer relay. Direct requests
-and requests from downstream 2 are ignored. The normal daemon and Android
-service have no case-install command.
+and requests from downstream 2 are ignored. The normal updater and Android
+service have no case-install command; the Linux command below is opt-in.
 
 The optional test takes the unmodified Apple ZIP already on disk. With
 the workspace dependencies cached, run:
@@ -58,14 +62,29 @@ binary is distributed with the test. The synthetic peer requests the
 entire binary to exercise offsets; a real accessory selects its own ranges.
 The 242-byte inner budget is a Pro 2 reference value used by the fixture.
 
-## Transfer state and remaining hardware work
+## Transfer state and case-originated assets
 
 The in-memory sender compares the complete offer echo, serves range retries,
 acknowledges processing for its own asset and records staging only on a
 case notification after data has been served. A rejected or interrupted
 session cannot resume by replaying the old request. Integrators must discard
 the session on timeout, primary switch or link loss. The Linux preflight
-and sender both check the archive's ticket requirements before an offer.
+and ordinary sender check the archive's ticket requirements before an offer.
+The Rap sender serves the complete original ROSE payload, while parent
+staging remains gated on confirmation of the ticket in the same session.
+
+### Auxiliary case assets
+
+The case can offer an `MTIC` metrics index or `CRSH` crash report separately
+from an IM4M challenge. The opt-in sender echoes a supported descriptor,
+then reads at most 16 KiB in correlated ranges. It checks each response's
+asset ID, offset, status and byte counts; `MTIC` must also have a valid
+SuperBinary envelope. After the complete body, the sender discards its bytes,
+sends a success receipt (`0x09`) and requires the exact receipt confirmation
+(`0x0f`). `CRSH` contents are opaque; acknowledging receipt may let the case
+release the report, so this path does not promise to preserve it. Firmware
+transfer can continue after that exchange. One live run progressed after
+`CRSH` receipt, but whether that receipt was necessary remains unproven.
 
 ### Case-originated IM4M offers
 
@@ -77,19 +96,20 @@ descriptor bytes. It retains the descriptor independently of firmware
 progress. An identical offer is acknowledged again. A different offer
 cannot replace the pending one until withdrawal or the end of the session.
 
-The protocol tests exercise this exchange on either side of a 206-byte ROSE
-response. The optional Apple-archive replay above checks the same two orders
-using the first 206 ROSE bytes from the pinned 9B47 case ZIP. Both schedules
+The protocol tests exercise this exchange before ROSE and after the full
+896,868-byte ROSE payload from the pinned 9B47 case ZIP. Both schedules
 and the incoming offer are synthetic. The Linux and Android engines only
-report the ID and length of a tagged case offer outside a case transfer.
+report the ID and length of a tagged case offer outside the opt-in case transfer.
 The per-session Rust receiver can pull one bounded range at a time from
 an explicitly tagged case offer. It continues at the actual byte count
 returned, discards partial data on withdrawal or link reset, and delivers
 the complete body once. An untagged descriptor alone leaves the payload
 type unknown. The [IM4M body replay](../tools/firmware/rose/README.md#replay-a-case-originated-im4m-body)
 covers decoding a supported request and reconstructing the controller's reply
-in memory. The actual request layout, ticket binding and order relative to
-the first ROSE response remain unverified on A3122 hardware.
+in memory. The case offered a complete IM4M body after all ROSE bytes in a
+live session; the synthetic tests also cover an earlier offer. The later
+successful hardware session is described below. An offline replay alone does
+not establish ticket acceptance.
 
 ### Hardware observations
 
@@ -105,33 +125,130 @@ case query reported active 8.1.34.0, staged 0.0.0.0 and last error 0/0.
 In two short read-only sessions the case acknowledged a bulk information
 query in the ROSE context. The manufacturer query timed out after 12 s.
 The chip-model query received a status-zero echo matching the complete
-query, then the link closed before a correlated values message. The
-model and device-specific signing inputs remain unknown. The observed
+query, then the link closed before a correlated values message. Those bulk
+queries did not reveal the device-specific signing inputs; the later IM4M
+challenge did. The observed
 accessory-originated dynamic offer carried the descriptor tag `MTIC`.
 A descriptor tag and a payload tag inside an asset are separate fields.
-The Linux daemon has no live case-update command.
+These observations predate the opt-in live case-update command.
+
+In an explicit 9B47 session on 10 December 2026, the case again accepted
+the stock offer. Calvados answered its first 206-byte ROSE request with
+the original bytes at 15,758,161. The next request was for another 206
+bytes at 15,758,367, still inside `rkos`; the case had not offered IM4M.
+The diagnostic gate withheld that request and withdrew the offer after
+60 seconds. The 206-byte limit is a test boundary, not a boundary in the
+Apple archive. ROSE data spans 15,758,161..16,655,029 (896,868 bytes).
+No case installation was confirmed by this session.
+
+In a subsequent opt-in session, the A3122 requested the full original ROSE
+payload and then offered a 704-byte IM4M body. The signing worker rejected
+that body because its parser expected the challenge fields in the asset
+metadata instead of the payload metadata; it sent no Apple signing request
+and returned no ticket. The USB device disconnected and reappeared about
+five seconds after the session ended. That timing is consistent with a case
+restart, but does not establish its cause. The last independently verified
+active case version was 8.1.34.0; this run did not confirm staging or an
+installed update. The corrected parser accepts the captured metadata layout
+in offline replay.
+
+In the next opt-in session, the case offered `MTIC`. The host echoed the
+descriptor but did not read the body. The A3122 accepted the stock 9B47 offer
+and sent no firmware DataRequest for 60 seconds. A subsequent read still
+reported active version 8.1.34.0. This observation motivated the bounded
+auxiliary read path above; it does not prove that `MTIC` caused the stall.
+
+In the following opt-in session, the host read a complete 8,308-byte `CRSH`
+body and exchanged the success receipt (`0x09`) and exact confirmation
+(`0x0f`). The case then requested stock firmware ranges. Calvados served the
+first 206 ROSE bytes and later the complete original ROSE payload; the case
+offered a complete IM4M challenge after ROSE. Apple's signing service returned
+`STATUS=0`, `MESSAGE=SUCCESS` and a 2,550-byte `Rap,Ticket`. The then-current
+response parser rejected the envelope's `@ServerVersion` and `@ServerConfig`
+keys, so no ticket asset was offered to the case and no staging was confirmed.
+The USB device disconnected and reappeared about five seconds after the
+session aborted. The corrected parser accepts that saved response and
+reconstructs a 3,254-byte IM4M reply in offline replay. Ticket delivery,
+case acceptance and installation were not verified in that run.
+
+A later session with the corrected response parser delivered the 3,254-byte
+reply, which the case requested in full. The case reported successful
+processing of the Rap asset and then staged the parent 9B47 asset. That
+client version did not send Apply Staged Assets. A fresh read still reported
+active version 8.1.34.0, including after a manual USB power cycle. This
+separated successful staging from installation.
+
+In the final 10 December session, the A3122 again requested the original
+ROSE payload and offered IM4M afterward. Apple returned a Rap ticket for
+the challenge; the case consumed the reply, confirmed its processing and
+reported the parent asset staged. Calvados acknowledged that notification
+with `0x0F`, then sent Apply Staged Assets (`0x0A`) on the same relay. The
+case's `0x0B` response contained status 0 and flags 1, the UARP success
+value. About 52 seconds later, USB disconnected without operator action;
+initial re-enumeration attempts failed with `-71`. After 30 minutes with the
+lid closed, a separate read-only Bluetooth session returned primary earbud
+version 9.1.47.0 and case tag 5 **active version 9.1.47.0**, tag 6
+**0.0.0.0** and tag 8 **error 0/0**. This readback confirms that the A3122
+installed 9B47. It does not by itself establish the state of the USB data
+interface after the reboot. On a later cable replug with the lid open, the
+case chimed, but the host still saw neither a `05ac:13a1` USB device nor a
+new kernel USB event on that port. On a different USB port of the same PC,
+Linux later enumerated the Charging Case HID device (`05ac:13a1`), which
+remained visible after one more disconnect and successful reconnection.
+Its USB `bcdDevice` field changed from `51.09` before the update to `5b.00`
+afterward; this supports the readback without encoding the UARP version
+exactly. The cause of the initial `-71` errors and failed enumeration on
+the first port is unknown; these observations do not establish intentional
+firmware behavior. No private ECID, nonce or ticket is included in this
+report.
 
 ## Linux session diagnostic
 
 The opt-in `calvados daemon-rap PAIRED_BT_ADDRESS ZIP` mode uses one selected,
 paired Bluetooth connection. It asks downstream endpoint 1 for information
-tag 2 and requires the model `A3122` before following a stock 9B47 offer.
-Only a descriptor sent by that daemon and echoed by the case establishes the
-parent asset. The case's IM4M offer and each requested and successfully sent
-206-byte ROSE prefix are recorded in order without logging their contents.
-The worker receives only frames from that session. A link loss, primary-bud
-switch, asset withdrawal or timeout ends it.
+tag 2 but does not initiate a case transfer. A link loss or primary-bud
+switch ends the diagnostic session.
 
-The normal Calvados updater does not offer the A3122 package through this
-route or retrieve a case-originated IM4M body. Thus this mode can check the
-model on a real link, while the full signing path has only been exercised
-with simulated UARP messages. The isolated test uses the real Rust demultiplexer,
-private worker connection, libtatsu builder and Rust response parser with a
-loopback TLS signing fixture. It covers IM4M before and after the stock 206
-bytes, request-without-response, missing echo, wrong model, signing refusal
-and disconnection while a response is pending. A successful response means
-that TSS returned a `Rap,Ticket` field. The accessory's acceptance and the
-actual order on A3122 hardware remain unverified.
+The separate `calvados daemon-case-9b47 PAIRED_BT_ADDRESS CASE_ZIP BUDS_ZIP`
+mode uses the same paired peer. It identifies the selected case endpoint
+through a valid, nonzero active-version response after the Pro 3 primary
+accepts its hold.
+It also sends the model query in the discovery sequence observed on the live
+case, but treats its later reply as informational in active mode. The two
+ZIPs are the original, separately verified Apple 9B47 packages for A3122 and
+A3064. It first offers the A3064 image to the primary earbud with an
+advertised version bump, but serves no more than 10% of its original FTAB.
+This temporary offer is intended to keep
+the Bluetooth link across lid closure. Calvados never completes or stages it
+and retires the hold after about 30 minutes. With both earbuds seated and
+USB-C power connected, begin with the lid open. Wait until Calvados reports
+the earbud hold ready; close the lid only when the operator signals.
+When endpoint 1 appears and is identified, the host offers the unmodified
+Apple A3122 9B47 archive through the primary earbud. It serves requested
+stock case bytes, including all of ROSE. If the case offers an IM4M challenge,
+Calvados reads it and builds an Apple Rap request from the case's ECID,
+challenge fields and the package's measured ROSE components. If Apple returns
+a usable ticket, the controller offers it as a new dynamic IM4M asset and
+waits for the case's processing result before accepting parent
+staging. It acknowledges parent processing (`0x0F`), then sends one Apply
+Staged Assets request (`0x0A`) on that same relay and checks the exact `0x0B`
+response. Status 0 with flags 1 reports success; the running version must
+still be read from a new session. If the relay drops before the response, the
+Apply result is unknown and the command does not retry blindly. A case
+already reporting 9B47 or newer receives no stock offer. USB-C supplies
+power; UARP uses Bluetooth through the earbud. This mode is isolated from the
+normal earbud update and Android.
+
+The full signing and reply path has been exercised offline with a captured
+challenge and a simulated signing response. The isolated test uses the real
+Rust demultiplexer, private worker connection, libtatsu builder and Rust
+response parser with a loopback TLS signing fixture. It covers IM4M before
+ROSE and after the complete original payload, request-without-response,
+missing echo, signing refusal and disconnection while a response is pending.
+A successful offline response means TSS returned a `Rap,Ticket` field; that
+test alone does not establish hardware acceptance. The live session above
+confirmed ticket delivery, parent staging, Apply success and active version
+9.1.47.0 in a separate readback.
 
 See the [offline ROSE diagnostics](../tools/firmware/rose/README.md) for a
 transport-independent replay and comparison of the two Apple packages,
