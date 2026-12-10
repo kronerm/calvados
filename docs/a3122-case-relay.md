@@ -204,6 +204,11 @@ report.
 
 ## Linux session diagnostic
 
+The case update mode is experimental and provided as is, without warranty.
+A failed firmware installation can leave the case unusable. The operator
+accepts that risk and should verify the case model and both original Apple
+archives before starting.
+
 The opt-in `calvados daemon-rap PAIRED_BT_ADDRESS ZIP` mode uses one selected,
 paired Bluetooth connection. It asks downstream endpoint 1 for information
 tag 2 but does not initiate a case transfer. A link loss or primary-bud

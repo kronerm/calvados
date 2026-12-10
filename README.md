@@ -215,6 +215,10 @@ the ticket and stages the parent asset, the client acknowledges processing
 version or newer. The normal earbud updater and Android do not enter this
 opt-in path.
 
+This firmware path is experimental and provided as is, without warranty.
+Installing firmware can leave the case unusable; the person running it accepts
+that risk and should verify the case model and both Apple archives first.
+
 On 10 December 2026, the A3122 returned `0x0B status=0, flags=1` for Apply.
 After its spontaneous USB disconnect, an independent read-only Bluetooth
 session reported active case version **9.1.47.0**, pending version
