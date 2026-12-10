@@ -10,6 +10,7 @@ mod hci;
 mod mpris;
 mod pipewire;
 mod presence;
+mod rap_session;
 mod rose_trace;
 mod state;
 
@@ -51,6 +52,7 @@ const PAIRING_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// monitor; everything they change goes through [`Input`]s to the loop.
 struct Daemon {
     adapter: bluer::Adapter,
+    rap: Option<Arc<rap_session::Config>>,
     inputs: mpsc::UnboundedSender<Input>,
     /// Published to D-Bus; only changes are signalled.
     status: watch::Sender<Status>,
@@ -97,20 +99,31 @@ impl Daemon {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     match std::env::args().skip(1).collect::<Vec<_>>()[..] {
-        [] => daemon().await,
+        [] => daemon(None).await,
+        [ref cmd, ref peer, ref archive] if cmd == "daemon-rap" => {
+            let config = rap_session::Config::new(peer.parse()?, std::path::Path::new(archive))?;
+            daemon(Some(Arc::new(config))).await
+        }
         ref args => cli::run(args).await,
     }
 }
 
-async fn daemon() -> anyhow::Result<()> {
-    tracing_subscriber::registry()
-        .with(EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+async fn daemon(rap: Option<Arc<rap_session::Config>>) -> anyhow::Result<()> {
+    // Diagnostic mode handles device-bound identifiers. Even a global debug
+    // filter must not dump AACP payloads, network response bodies or peer IDs.
+    let filter = if rap.is_some() {
+        EnvFilter::new("off,calvados::rap=info")
+    } else {
+        EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             format!(
                 "{}=info,protocol=info,firmware_fetch=info",
                 env!("CARGO_CRATE_NAME")
             )
             .into()
-        }))
+        })
+    };
+    tracing_subscriber::registry()
+        .with(filter)
         // No colour codes in the journal.
         .with(tracing_subscriber::fmt::layer().with_ansi(std::io::stdout().is_terminal()))
         .init();
@@ -133,7 +146,9 @@ async fn daemon() -> anyhow::Result<()> {
         );
     }
 
-    hci::spawn();
+    if rap.is_none() {
+        hci::spawn();
+    }
 
     let audio = pipewire::Audio::spawn();
     let media = mpris::Media::spawn(audio.streams())
@@ -144,6 +159,7 @@ async fn daemon() -> anyhow::Result<()> {
     let (inputs, mut received) = mpsc::unbounded_channel();
     let daemon = Arc::new(Daemon {
         adapter,
+        rap,
         inputs,
         status: watch::Sender::new(Status::of(&engine, None)),
         media,
@@ -174,6 +190,7 @@ async fn shutdown_signal() {
 
 /// One AACP session.
 struct Session {
+    rap: Option<rap_session::RapBridge>,
     device: bluer::Device,
     stream: bluer::l2cap::SeqPacket,
     buf: Vec<u8>,
@@ -186,7 +203,7 @@ struct Session {
 enum Aacp<'a> {
     /// Kept across iterations: cancelling it could cut an L2CAP connect.
     Attaching(Pin<Box<dyn Future<Output = anyhow::Result<Session>> + 'a>>),
-    Up(Session),
+    Up(Box<Session>),
 }
 
 /// What the connection brought.
@@ -202,14 +219,14 @@ impl<'a> Aacp<'a> {
 
     fn session(&self) -> Option<&Session> {
         match self {
-            Self::Up(session) => Some(session),
+            Self::Up(session) => Some(session.as_ref()),
             Self::Attaching(_) => None,
         }
     }
 
     fn session_mut(&mut self) -> Option<&mut Session> {
         match self {
-            Self::Up(session) => Some(session),
+            Self::Up(session) => Some(session.as_mut()),
             Self::Attaching(_) => None,
         }
     }
@@ -221,7 +238,7 @@ impl<'a> Aacp<'a> {
             Self::Attaching(attaching) => {
                 let session = attaching.await?;
                 let pods = MacAddress::new(session.device.address().0);
-                *self = Self::Up(session);
+                *self = Self::Up(Box::new(session));
                 Ok(Arrived::Attached(pods))
             }
             Self::Up(session) => receive(session).await.map(Arrived::Packets),
@@ -258,12 +275,21 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
             model.and_then(|model| catalog.latest(model)),
         ));
         let wake = engine.next_wake().map(tokio::time::Instant::from_std);
+        let signing = aacp
+            .session()
+            .and_then(|s| s.rap.as_ref())
+            .is_some_and(rap_session::RapBridge::active);
         let effects = tokio::select! {
             arrived = aacp.next() => match arrived {
                 Ok(Arrived::Attached(pods)) => {
                     observer = rose_trace::Observer::default();
                     tracing::debug!(target: "calvados::rose", "session started");
-                    engine.connected(pods, Instant::now())
+                    let effects = engine.connected(pods, Instant::now());
+                    if aacp.session().is_some_and(|s| s.rap.is_some()) {
+                        engine.set_case_model_query(true);
+                        tracing::info!(target:"calvados::rap", "selected paired primary connected");
+                    }
+                    effects
                 },
                 Ok(Arrived::Packets(packets)) => {
                     let now = Instant::now();
@@ -272,6 +298,9 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                         .inspect(|packet| {
                             tracing::debug!(?packet, "rx");
                             observer.received(packet);
+                            if let Some(bridge) = aacp.session_mut().and_then(|s| s.rap.as_mut()) {
+                                bridge.receive(packet);
+                            }
                         })
                         .flat_map(|packet| engine.handle(packet, now))
                         .collect()
@@ -280,6 +309,21 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                     aacp.down(daemon, &mut engine, &e);
                     Vec::new()
                 }
+            },
+            () = tokio::time::sleep(Duration::from_millis(250)), if signing => {
+                if let Some(result) = aacp.session_mut().and_then(|s| s.rap.as_mut()).and_then(|b| b.poll()) {
+                    match result {
+                        rap_session::Outcome::TssResponse => tracing::info!(
+                            target:"calvados::rap",
+                            "Apple TSS returned a Rap,Ticket field; accessory acceptance remains unverified"
+                        ),
+                        rap_session::Outcome::Refused => tracing::info!(
+                            target:"calvados::rap",
+                            "Apple Rap exchange ended without a usable response"
+                        ),
+                    }
+                }
+                Vec::new()
             },
             () = sleep_until(wake) => engine.tick(Instant::now()),
             Some(input) = inputs.recv() => match input {
@@ -325,7 +369,12 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                     let _ = reply.send(answer);
                     effects
                 }
-                Input::CancelUpdate => engine.cancel_update(),
+                Input::CancelUpdate => {
+                    if let Some(bridge) = aacp.session_mut().and_then(|s| s.rap.as_mut()) {
+                        bridge.end();
+                    }
+                    engine.cancel_update()
+                }
                 Input::Pod(setting, raw) => engine.set_pod(setting, raw),
                 Input::Rename(name) => engine.rename(&name),
                 Input::Package(package) => engine.package(package, Instant::now()),
@@ -339,7 +388,7 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
             }
         };
         for effect in effects {
-            if let Err(e) = perform(daemon, aacp.session(), effect, &mut observer).await {
+            if let Err(e) = perform(daemon, aacp.session_mut(), effect, &mut observer).await {
                 aacp.down(daemon, &mut engine, &e);
                 break;
             }
@@ -375,16 +424,19 @@ async fn receive(session: &mut Session) -> anyhow::Result<Vec<Packet>> {
 /// Perform one engine [`Effect`]; an error ends the session.
 async fn perform(
     daemon: &Daemon,
-    session: Option<&Session>,
+    session: Option<&mut Session>,
     effect: Effect,
     observer: &mut rose_trace::Observer,
 ) -> anyhow::Result<()> {
-    let pods = session.map(|session| session.device.address());
+    let pods = session.as_deref().map(|session| session.device.address());
     match effect {
         Effect::Send(bytes) => {
             if let Some(session) = session {
                 session.stream.send(&bytes).await?;
                 observer.sent(&bytes);
+                if let Some(bridge) = &mut session.rap {
+                    bridge.sent(&bytes);
+                }
             }
         }
         Effect::RouteAudio => {
@@ -426,7 +478,17 @@ async fn perform(
 /// link.
 async fn attach(daemon: &Daemon, after: Duration) -> anyhow::Result<Session> {
     tokio::time::sleep(after).await;
-    let (device, link) = connected_airpods(&daemon.adapter).await;
+    let (device, link) = if let Some(config) = &daemon.rap {
+        let device = daemon.adapter.device(config.peer)?;
+        anyhow::ensure!(
+            config.selects(device.address(), device.is_paired().await?),
+            "selected peer is not paired"
+        );
+        let link = bluez::wait_connected(&device).await?;
+        (device, link)
+    } else {
+        connected_airpods(&daemon.adapter).await
+    };
     // Don't stream until we take the audio: connecting alone mustn't pull
     // it away from the phone. Needs no AACP. An existing link may be ours
     // and playing: the session decides once it knows the source.
@@ -446,7 +508,17 @@ async fn attach(daemon: &Daemon, after: Duration) -> anyhow::Result<Session> {
         send = stream.send_mtu()?,
         "AACP MTU"
     );
+    let rap = if let Some(config) = &daemon.rap {
+        anyhow::ensure!(
+            config.selects(device.address(), device.is_paired().await?),
+            "peer pairing changed"
+        );
+        Some(rap_session::RapBridge::new(Arc::clone(config)))
+    } else {
+        None
+    };
     Ok(Session {
+        rap,
         buf: vec![0u8; stream.recv_mtu()?],
         device,
         stream,

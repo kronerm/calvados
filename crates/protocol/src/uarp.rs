@@ -342,6 +342,11 @@ pub fn running_version_query() -> [Vec<u8>; 3] {
     ]
 }
 
+/// Model name (tag 2), sent after downstream discovery messages 1 through 3.
+pub(crate) fn case_model_query() -> Vec<u8> {
+    message(Sent::InformationRequest, 4, &2u32.to_be_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

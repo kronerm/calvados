@@ -1,6 +1,6 @@
 #!/bin/sh
 # Use cached Rust dependencies and the two unmodified stock archives. This
-# script invokes only file-based commands. It never starts the daemon.
+# suite uses file replays and a daemon-hook test with local IPC and loopback TLS.
 set -eu
 if [ "$#" -ne 2 ]; then
     echo "usage: $0 A3122-9B47.zip A3064-9B47.zip" >&2
@@ -85,3 +85,4 @@ PY
 )
 python3 -B "$here/check_capture.py" "$binary" "$case_zip" "$buds_zip"
 python3 -B "$here/check_rap_exchange.py" "$scratch/builder" "$binary" "$case_zip" "$buds_zip"
+python3 -B "$here/check_daemon_session.py" "$case_zip" "$scratch/builder" "$binary"

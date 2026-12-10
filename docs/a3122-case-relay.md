@@ -111,6 +111,28 @@ accessory-originated dynamic offer carried the descriptor tag `MTIC`.
 A descriptor tag and a payload tag inside an asset are separate fields.
 The Linux daemon has no live case-update command.
 
+## Linux session diagnostic
+
+The opt-in `calvados daemon-rap PAIRED_BT_ADDRESS ZIP` mode uses one selected,
+paired Bluetooth connection. It asks downstream endpoint 1 for information
+tag 2 and requires the model `A3122` before following a stock 9B47 offer.
+Only a descriptor sent by that daemon and echoed by the case establishes the
+parent asset. The case's IM4M offer and each requested and successfully sent
+206-byte ROSE prefix are recorded in order without logging their contents.
+The worker receives only frames from that session. A link loss, primary-bud
+switch, asset withdrawal or timeout ends it.
+
+The normal Calvados updater does not offer the A3122 package through this
+route or retrieve a case-originated IM4M body. Thus this mode can check the
+model on a real link, while the full signing path has only been exercised
+with simulated UARP messages. The isolated test uses the real Rust demultiplexer,
+private worker connection, libtatsu builder and Rust response parser with a
+loopback TLS signing fixture. It covers IM4M before and after the stock 206
+bytes, request-without-response, missing echo, wrong model, signing refusal
+and disconnection while a response is pending. A successful response means
+that TSS returned a `Rap,Ticket` field. The accessory's acceptance and the
+actual order on A3122 hardware remain unverified.
+
 See the [offline ROSE diagnostics](../tools/firmware/rose/README.md) for a
 transport-independent replay and comparison of the two Apple packages,
 and the [Pro 2 case investigation](case.md) for earlier hardware.

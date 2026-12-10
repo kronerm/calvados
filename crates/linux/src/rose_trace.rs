@@ -61,7 +61,7 @@ fn label(tag: [u8; 4]) -> &'static str {
 
 /// Outbound effects each carry one complete AACP frame. Borrow the UARP
 /// payload only when the framing matches, without decoding other traffic.
-fn sent_uarp(frame: &[u8]) -> Option<&[u8]> {
+pub(super) fn sent_uarp(frame: &[u8]) -> Option<&[u8]> {
     let body = frame
         .strip_prefix(protocol::aacp::frame::DATA_MAGIC.as_slice())?
         .strip_prefix(protocol::uarp::OPCODE.to_le_bytes().as_slice())?;
@@ -70,7 +70,7 @@ fn sent_uarp(frame: &[u8]) -> Option<&[u8]> {
 }
 
 impl Observer {
-    fn report(&mut self, dir: Direction, bytes: &[u8]) -> Result<Value> {
+    pub(super) fn report(&mut self, dir: Direction, bytes: &[u8]) -> Result<Value> {
         let (mut kind, mut id, mut body) = frame(bytes)?;
         let route = if kind == 0x1b {
             let child = u16be(&mut body)?;
@@ -101,6 +101,7 @@ impl Observer {
                 let version = u16be(&mut body)?;
                 json!({"event":"protocol-version","status":status,"version":version})
             }
+            3 if body.len() == 4 => json!({"event":"info-request","field":u32be(&mut body)?}),
             4 => {
                 let status = u16be(&mut body)?;
                 let mut info = json!({"event":"accessory-info","status":status});

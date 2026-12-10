@@ -312,6 +312,7 @@ impl Session {
             uarp: Uarp {
                 hold: Some(now + UARP_SETTLE),
                 query: VersionQuery::Due,
+                identify_case: false,
                 id: 0,
             },
             told: None,
@@ -361,6 +362,8 @@ struct Uarp {
     /// frame reaching a bud that isn't primary aborts it).
     hold: Option<Instant>,
     query: VersionQuery,
+    /// Request the downstream model on this explicitly selected connection.
+    identify_case: bool,
     /// For the engine's own messages (the updater counts its own).
     id: u16,
 }
@@ -503,6 +506,14 @@ impl Engine {
             .filter(|update| same && !update.is_over());
         self.link = Link::Up(Session::new(pods, now));
         vec![Effect::Send(handshake())]
+    }
+
+    /// Include the public model field in downstream discovery for this connection.
+    /// A new connection always starts with the normal version-only discovery.
+    pub fn set_case_model_query(&mut self, enabled: bool) {
+        if let Some(session) = self.session_mut() {
+            session.uarp.identify_case = enabled;
+        }
     }
 
     /// The AACP session ended. Unless both buds were put away (the case
@@ -1662,10 +1673,12 @@ impl Engine {
                 let ack = Message::DownstreamAddedAck { id }.encode(session.uarp.id);
                 // The case tunnels through the primary only while we hold the
                 // pods across a lid close: ask its version (docs/case.md).
+                let identify_case = id == uarp::CASE && session.uarp.identify_case;
                 let query = (id == uarp::CASE)
                     .then(uarp::running_version_query)
                     .into_iter()
                     .flatten()
+                    .chain(identify_case.then(uarp::case_model_query))
                     .map(|message| {
                         session.uarp.id = session.uarp.id.wrapping_add(1);
                         Message::Relay {
@@ -1705,6 +1718,10 @@ impl Engine {
                     Some(Received::RunningVersion(exact)) if downstream == uarp::CASE => {
                         tracing::info!(%exact, "UARP: the case's firmware");
                     }
+                    // Dynamic data from the case can contain signing parameters.
+                    _ if downstream == uarp::CASE => {
+                        tracing::debug!(bytes = message.len(), "UARP: case message")
+                    }
                     received => tracing::info!(
                         downstream,
                         ?received,
@@ -1712,11 +1729,11 @@ impl Engine {
                         "UARP: from downstream"
                     ),
                 }
-                // The version query's last answer ends a probe.
-                let answered = matches!(
-                    received,
-                    Some(Received::RunningVersion(_) | Received::Other { kind: 4 })
-                );
+                // A model reply can arrive before the version reply. Only
+                // information tag 5 finishes the case-version probe.
+                let answered = matches!(received, Some(Received::RunningVersion(_)))
+                    || (matches!(received, Some(Received::Other { kind: 4 }))
+                        && message.get(8..12) == Some(&5u32.to_be_bytes()[..]));
                 let probing = self
                     .updater()
                     .is_some_and(|updater| matches!(updater.goal(), Goal::ProbeCase));
@@ -3250,14 +3267,40 @@ mod tests {
         }
 
         #[test]
+        fn case_model_query_is_opt_in_for_one_connection_and_endpoint() {
+            let mut e = ready();
+            e.set_case_model_query(true);
+            let fx = from_pods(&mut e, 0x17, &[0, 1], later());
+            let messages = uarp(&fx);
+            assert_eq!(messages.len(), 5);
+            // Downstream 1, information request ID 4, public model field 2.
+            assert_eq!(&messages[4][6..], &[0, 1, 0, 3, 0, 4, 0, 4, 0, 0, 0, 2]);
+            assert_eq!(kinds(&from_pods(&mut e, 0x17, &[0, 2], later())), [0x18]);
+            let peer = e.pods().unwrap();
+            e.connected(peer, later());
+            assert!(!e.session().unwrap().uarp.identify_case);
+        }
+
+        #[test]
         fn a_case_probe_ends_once_the_case_answered() {
             let mut e = ready();
+            e.set_case_model_query(true);
             e.prepare_update(release(), Goal::ProbeCase).unwrap();
             assert_eq!(
                 kinds(&e.package(Some(package()), later())),
                 [0x00, 0x01, 0x05]
             );
             from_pods(&mut e, 0x17, &[0, 1], later());
+            let model = [
+                &[0, 4, 0, 16, 0, 4, 0, 0, 0, 0, 0, 2, 0, 0, 0, 6][..],
+                b"A3122\0",
+            ]
+            .concat();
+            let fx = from_pods(&mut e, 0x1b, &[&[0, 1][..], &model].concat(), later());
+            assert!(
+                fx.is_empty(),
+                "the model reply cannot finish a version probe"
+            );
             // The case's version: its information response, relayed.
             let info = [
                 &[0, 4, 0, 26, 0, 3, 0, 0, 0, 0, 0, 5, 0, 0, 0, 16][..],

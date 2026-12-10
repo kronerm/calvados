@@ -199,6 +199,12 @@ archive includes a ROSE payload requiring personalization. On Linux,
 `calvados firmware check-case-9b47 ZIP` checks that exact archive locally
 and reports the outstanding signing requirement before any Bluetooth
 connection. See the [A3122 hardware observations and tests](docs/a3122-case-relay.md).
+The optional `calvados daemon-rap PAIRED_BT_ADDRESS ZIP` diagnostic selects one
+paired Bluetooth peer, asks the case for its model, and follows a case update
+on that connection. It needs the Linux package's Rap helper and the exact
+A3122 9B47 ZIP. The current updater cannot initiate that case transfer, so
+the diagnostic cannot update the case or establish the order of its ROSE and
+IM4M messages on this hardware yet.
 
 ## Logs
 

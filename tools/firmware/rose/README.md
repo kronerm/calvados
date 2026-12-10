@@ -200,7 +200,11 @@ Linux. The returned envelope has passed transport authentication and the Rust
 format checks. Accessory-side ticket validation and installation require a
 separate verified delivery path.
 
-The offline suite substitutes a synthetic signing peer for this callback and
-exercises curl against a private local TLS server. The stock Linux daemon does
-not start a personalized case transfer. No production Bluetooth entry point
-currently calls this helper.
+The opt-in Linux `daemon-rap PAIRED_BT_ADDRESS ZIP` mode follows events on the
+daemon's selected paired connection and passes a matching case session to a
+private worker. The worker reports only whether the TSS reply included a
+well-formed `Rap,Ticket` field. The normal updater does not initiate a case
+transfer or receive a case-originated IM4M body, so this diagnostic currently
+has no live path to request a ticket from this A3122. The offline suite
+substitutes synthetic UARP messages and a private loopback TLS server. The
+physical order relative to the ROSE prefix remains unknown.
