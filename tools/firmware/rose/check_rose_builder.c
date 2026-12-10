@@ -53,12 +53,23 @@ static uint64_t data_size(plist_t value)
 static int measured_rose_manifest(plist_t components)
 {
     static const char *names[] = {"Rap,RTKitOS", "Rap,SoftwareBinaryDsp1", "Rap,RTKitIOConfig"};
+    static const char *flags[] = {"ESEC", "EPRO", "Trusted"};
     if (!components || plist_dict_get_size(components) != sizeof(names) / sizeof(*names))
         return 0;
     for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
         plist_t entry = plist_dict_get_item(components, names[i]);
-        if (!PLIST_IS_DICT(entry) || plist_dict_get_size(entry) != 1 ||
-            data_size(plist_dict_get_item(entry, "Digest")) != 48)
+        if (!PLIST_IS_DICT(entry) || data_size(plist_dict_get_item(entry, "Digest")) != 48)
+            return 0;
+        size_t count = 1;
+        for (size_t j = 0; j < sizeof(flags) / sizeof(*flags); j++) {
+            plist_t flag = plist_dict_get_item(entry, flags[j]);
+            if (flag) {
+                if (!PLIST_IS_BOOLEAN(flag))
+                    return 0;
+                count++;
+            }
+        }
+        if (plist_dict_get_size(entry) != count)
             return 0;
     }
     return 1;
@@ -66,9 +77,10 @@ static int measured_rose_manifest(plist_t components)
 
 static int add_device_parameters(plist_t parameters, plist_t device)
 {
-    /* These are the fields copied by libtatsu's Rose builder. A NonceHash
-       cannot stand in for the challenge itself. Component data comes only
-       from the separately checked manifest, never from this dictionary. */
+    /* These are the fields copied by libtatsu's Rose builder. The frontend
+       maps a dynamic IM4M's 32-byte nonce hash to Rap,Nonce; a manual plist
+       must supply Rap,Nonce explicitly. Component data comes only from the
+       separately checked manifest, never from this dictionary. */
     static const struct {
         const char *key;
         plist_type type;
@@ -77,7 +89,8 @@ static int add_device_parameters(plist_t parameters, plist_t device)
         {"Rap,BoardID", PLIST_INT, 0}, {"Rap,ChipID", PLIST_INT, 0},
         {"Rap,ECID", PLIST_INT, 1}, {"Rap,Nonce", PLIST_DATA, 1},
         {"Rap,ProductionMode", PLIST_BOOLEAN, 0}, {"Rap,SecurityDomain", PLIST_INT, 0},
-        {"Rap,SecurityMode", PLIST_BOOLEAN, 0}, {"Rap,FdrRootCaDigest", PLIST_DATA, 0},
+        {"Rap,SecurityMode", PLIST_BOOLEAN, 0}, {"Rap,SocLiveNonce", PLIST_BOOLEAN, 0},
+        {"Rap,FdrRootCaDigest", PLIST_DATA, 0},
     };
     if (!device)
         return 0;
@@ -150,6 +163,16 @@ int main(int argc, char **argv)
     plist_dict_set_item(parameters, "Manifest", manifest);
     if (tss_request_add_rose_tags(request, parameters, NULL) < 0)
         goto done;
+    if (device_mode) {
+        /* libtatsu currently omits this CoreUARP dynamic-IM4M field. */
+        plist_t live = plist_dict_get_item(parameters, "Rap,SocLiveNonce");
+        if (live) {
+            plist_t copy = plist_copy(live);
+            if (!copy)
+                goto done;
+            plist_dict_set_item(request, "Rap,SocLiveNonce", copy);
+        }
+    }
     char *xml = NULL;
     uint32_t length = 0;
     if (plist_to_xml(request, &xml, &length) == PLIST_ERR_SUCCESS) {

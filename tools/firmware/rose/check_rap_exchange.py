@@ -79,18 +79,22 @@ def check(builder, client, case_zip, buds_zip):
 
 
 def check_im4m_paths(tmp, builder, client, archive, components, stock):
-    challenge = b"synthetic-case-challenge"
-    nonce_hash = hashlib.sha256(challenge).digest()
+    raw_nonce = b"raw-case"
+    nonce_hash = hashlib.sha256(b"independent synthetic challenge").digest()
     ecid = 0x0102030405060708
     identity = {
-        "Rap,BoardID": 3, "Rap,ChipID": 17, "Rap,ECID": ecid, "Rap,Nonce": challenge,
+        "Rap,BoardID": 3, "Rap,ChipID": 17, "Rap,ECID": ecid, "Rap,Nonce": nonce_hash,
         "Rap,SecurityDomain": 1, "Rap,SecurityMode": True, "Rap,ProductionMode": False,
+        "Rap,SocLiveNonce": False,
     }
+    requested_components = {key: value | {"ESEC": True, "EPRO": False, "Trusted": True}
+                            for key, value in components.items()}
     encoded = b"".join(tlv(tag, data) for tag, data in [
         (0x88B29104, struct.pack(">I", 3)), (0x88B29105, struct.pack(">I", 17)),
-        (0x88B29106, struct.pack(">Q", ecid)), (0x88B29107, challenge), (0x88B29108, nonce_hash),
+        (0x88B29106, struct.pack(">Q", ecid)), (0x88B29107, raw_nonce),
+        (0x88B29108, nonce_hash),
         (0x88B29109, struct.pack(">I", 1)), (0x88B2910A, struct.pack(">I", 1)),
-        (0x88B2910B, struct.pack(">I", 0)),
+        (0x88B2910B, struct.pack(">I", 0)), (0x88B29118, b"\x00"),
     ])
     asset = request_asset(components, identity=encoded)
     body = tmp / "case-request.uarp"
@@ -116,7 +120,7 @@ def check_im4m_paths(tmp, builder, client, archive, components, stock):
     capture = [sys.executable, "-B", here / "capture_request.py", client, "A3122", archive, "1", "9",
                trace, "--prepare-rap", request, "--builder", builder, "--parent-asset"]
     replay = [client, "firmware", "replay-rap-reply", body, response]
-    secret_markers = (challenge, base64.b64encode(challenge), base64.b64encode(nonce_hash),
+    secret_markers = (raw_nonce, base64.b64encode(raw_nonce), base64.b64encode(nonce_hash),
                       str(ecid).encode(), b"offline-response-marker")
 
     def run(args, *, success=True):
@@ -133,7 +137,7 @@ def check_im4m_paths(tmp, builder, client, archive, components, stock):
         request.unlink()
         fields = {key: value for key, value in built.items() if key.startswith("Rap,")}
         assert built.get("@Rap,Ticket") is True
-        assert plistlib.dumps(fields) == plistlib.dumps(identity | components)
+        assert plistlib.dumps(fields) == plistlib.dumps(identity | requested_components)
         return built
 
     reference = prepared(prepare)
@@ -143,19 +147,19 @@ def check_im4m_paths(tmp, builder, client, archive, components, stock):
         before, after = (firmware, rose) if offer_first else (firmware + rose, [])
         lines = fixture(asset, 1, tag=b"IM4M", before_offer=before, after_echo=after)
         trace.write_text("\n".join(lines) + "\n")
-        asyncio.run(check_signing_session(lines, archive, builder, client, identity, components))
+        asyncio.run(check_signing_session(lines, archive, builder, client, identity, requested_components))
         built = prepared(capture)
         # Native request headers contain volatile IDs; the Rap keys above
         # are what must agree between the raw body and both trace schedules.
-        response.write_bytes(simulated_tss(built, identity, components))
-        assert response.read_bytes() == simulated_tss(reference, identity, components)
+        response.write_bytes(simulated_tss(built, identity, requested_components))
+        assert response.read_bytes() == simulated_tss(reference, identity, requested_components)
         report = re.fullmatch(rb"IM4M reply replayed: (\d+) ticket bytes, (\d+) SuperBinary bytes "
                               rb"\(signature and device binding unverified\)\s*", run(replay + ["1"]))
         assert report and int(report[1]) == len(b"offline-response-marker") and int(report[2]) > int(report[1])
         run(replay + ["2"], success=False)
         run(capture + ["2"], success=False)
         assert not request.exists()
-        response.write_bytes(simulated_tss(built, identity | {"Rap,ECID": ecid + 1}, components))
+        response.write_bytes(simulated_tss(built, identity | {"Rap,ECID": ecid + 1}, requested_components))
         run(replay + ["1"], success=False)
         order = "before" if offer_first else "after"
         print(f"A3122 offline: IM4M {order} 206 stock ROSE bytes; native request matched, reply replayed, "

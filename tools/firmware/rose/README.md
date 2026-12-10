@@ -17,8 +17,9 @@ The runner pins both compressed archives by size and SHA-256, checks their
 three measured ROSE entries against their table contents, exercises the
 native libtatsu Rose builder for each model, runs the Rust workspace tests,
 and replays the case archive in memory through the range server. The Rust
-fixture interleaves a synthetic `IM4M` offer with the first 206 ROSE bytes
-from that archive in both orders and checks the client's replies. It also
+fixture checks a synthetic `IM4M` offer before ROSE and after all 896,868
+original ROSE bytes, including the second 206-byte request observed on the
+case, and checks the client's replies. It also
 replays a historical case descriptor and a **synthetic** transcript
 at the offset of the last observed case pull. An additional synthetic test
 reassembles a device-originated request for the case and both earbud routes,
@@ -45,14 +46,19 @@ calvados firmware inspect-rap-response saved-tss-response
 Supply the decoded Rap fields from the same case session as the request.
 The helper checks the stock ZIP against its catalog digest and gets the
 three measured components from ROSE. The device contributes the ECID and
-nonce. A nonce hash alone is insufficient. Supported optional fields retain
-their plist types. The output is a new mode-0600 file containing the private
-request. The terminal report contains field names only. The command operates
-on local inputs and does not submit the request.
+challenge fields. For a manually supplied plist, `Rap,Nonce` must contain
+the value required by that request path. The captured dynamic IM4M path maps
+its 32-byte nonce hash to `Rap,Nonce` and separately validates its raw nonce.
+Supported optional fields retain their plist types. The output is a new
+mode-0600 file containing the private request. The terminal report contains
+field names only. The command operates on local inputs and does not submit
+the request.
 
 The response command accepts XML or binary plist data, including the body
 of a successful Apple TSS reply. It returns the byte count for the top-level
-`Rap,Ticket`. A refusal or a malformed response exits unsuccessfully.
+`Rap,Ticket`. A successful TSS envelope can contain server metadata such as
+`@ServerVersion` and `@ServerConfig`; the parser checks these without treating
+them as ticket fields. A refusal or malformed response exits unsuccessfully.
 Signature verification and checking the ticket against the case's identity,
 challenge and component measurements are separate from parsing the envelope.
 The offline fixture uses an opaque test marker and supplies no signing key.
@@ -77,29 +83,40 @@ python3 tools/firmware/rose/capture_request.py /path/to/calvados A3122 A3122-9B4
   --builder ./calvados-rose-builder
 ```
 
-The supported request contains a single IM4M payload with metadata for
-ROSE and the plain Rap prefix. Request preparation checks the parent ID
-against the session and compares all three measurements with the pinned archive. It decodes the
-numeric ECID and original nonce in the payload's own scope. The optional
-board ID, chip ID, security domain and mode flags retain their native types.
-Unknown request layouts, variant ticket keys and hash-only requests need
-separate evidence before they can be handled.
+The supported request contains a single IM4M payload. The observed A3122
+body placed only the parent firmware asset ID (`0x88B29102`) in asset
+metadata. Its payload metadata held `ROSE`, `Rap`, the ECID, raw nonce,
+nonce hash and three component measurements. Request preparation checks the
+parent ID against the session and all three SHA-384 measurements against the
+selected stock archive. It rejects missing or malformed challenge fields
+and unsupported request layouts.
 
-The field mapping comes from the arm64e CoreUARP in macOS build 25G76.
+The dynamic IM4M field mapping comes from the arm64e CoreUARP in macOS build 25G76.
 The numeric ECID class returns type `0x88B29106` and decodes eight bytes in
 network order. The Nonce and NonceHash classes return `0x88B29107` and
 `0x88B29108` respectively. The relevant class methods begin at addresses
 `0x19fd1028c`, `0x19fd0fe68` and `0x19fd10c0c` in that build.
+In the dynamic `im4mCraftTatsuTickets:` path, the 32-byte NonceHash becomes
+Tatsu's `Rap,Nonce`; the eight-byte raw nonce is checked separately. The
+request also carries `Rap,SocLiveNonce` as a boolean. Each ROSE manifest
+entry contains its verified 48-byte `Digest` and, when represented by the
+challenge, typed `ESEC`, `EPRO` and `Trusted` booleans. The ordinary
+`craftTatsuRequests:` path uses the raw nonce differently; it is not the
+dynamic case-offer path.
 
 In the same framework, `processTssResponse:` assigns the selected ticket
 to the data of the corresponding payload in the original dynamic asset.
 `prepareDynamicAsset:error:` serializes the result. The reply replay checks
-that operation in memory for a contiguous, unpadded v3 template with an
+that operation in memory for a contiguous, unpadded v2 or v3 template with an
 initially empty payload data section. An in-memory accessory echoes the
 offer, pulls the result in ranges, and compares the reassembled bytes. The
-command reports the ticket and response sizes. Establishing ticket authenticity, device binding and acceptance
-by a physical A3122 requires additional evidence. The signing service and
-hardware are outside the replay.
+command reports the ticket and response sizes. The signing service and
+hardware are outside this replay. A private Apple response from a live
+session contained a 2,550-byte ticket; the corrected parser reconstructed a
+3,254-byte IM4M reply from it offline. In a later live session, the case
+requested the full reply and confirmed its processing. The independent case
+readback after Apply is documented in
+[the hardware observations](../../../docs/a3122-case-relay.md#hardware-observations).
 
 ## Individual checks
 
@@ -144,9 +161,9 @@ python3 tools/firmware/rose/package.py fields local-rap-parameters.plist
   its known component measurements with the selected stock ZIP. It lists
   field lengths, the parent asset ID when present, and whether the file
   declares ROSE and Rap. A missing measurement stays absent. This parser
-  has synthetic test coverage. No A3122 request asset was available to
-  validate the format on hardware. It does not retrieve the asset or
-  authenticate its origin.
+  has synthetic tests and was replayed against a complete 704-byte A3122
+  request captured in one live session. It does not retrieve the asset or
+  authenticate its origin on its own.
 * **Reassembly from an existing capture.** If the normal controller already
   pulled the asset, run `python3 tools/firmware/rose/capture_request.py /path/to/calvados A3122 A3122.zip 1 ASSET_ID session.trace`.
   Use the ID of the incoming dynamic offer. The input is a local regular file
@@ -154,9 +171,10 @@ python3 tools/firmware/rose/package.py fields local-rap-parameters.plist
   checks direction, endpoint, exact descriptor echo and corresponding ranges,
   and assembles the bytes only in memory. It rejects conflicting retries and
   incomplete transfers, and prints the request inventory described above.
-  Metrics and crash-log offers are excluded. The diagnostic size limit is
-  1 MiB. A metadata-only JSON report cannot reconstruct the asset. Keep any
-  original trace private; share the redacted inventory.
+  Metrics and crash-log offers are excluded from this IM4M reassembler. The
+  diagnostic size limit is 1 MiB. A metadata-only JSON report cannot
+  reconstruct the asset. Keep any original trace private; share the redacted
+  inventory.
 * **Device parameter inventory.** The input must be an existing top-level
   Rap parameter dictionary, XML or binary plist. The report gives presence,
   type errors and byte lengths for known fields. It distinguishes nonce from
@@ -174,8 +192,9 @@ The native check uses the public component measurements as inputs to the
 [Rose builder in libtatsu](https://github.com/libimobiledevice/libtatsu/blob/5be0a015d293fe942833ea4bf5d14d98e539fd4f/src/tss.c).
 The original BuildManifest contributes zero Rap measurements; the three
 verified entries contribute three. A request flag is distinct from a
-ticket issued by Apple. The A3122 exchange establishing its device inputs,
-ticket delivery and post-install version remains open.
+ticket issued by Apple. A captured A3122 challenge establishes the request
+layout on this hardware; the later live exchange and version readback are
+documented in the case relay guide.
 
 ### Rap session and HTTPS transport
 
@@ -198,13 +217,36 @@ This trust configuration applies only to this request. The native builder,
 curl and the Rust response parser exchange device-specific data in memory on
 Linux. The returned envelope has passed transport authentication and the Rust
 format checks. Accessory-side ticket validation and installation require a
-separate verified delivery path.
+case UARP response and a subsequent version check.
 
 The opt-in Linux `daemon-rap PAIRED_BT_ADDRESS ZIP` mode follows events on the
-daemon's selected paired connection and passes a matching case session to a
-private worker. The worker reports only whether the TSS reply included a
-well-formed `Rap,Ticket` field. The normal updater does not initiate a case
-transfer or receive a case-originated IM4M body, so this diagnostic currently
-has no live path to request a ticket from this A3122. The offline suite
-substitutes synthetic UARP messages and a private loopback TLS server. The
-physical order relative to the ROSE prefix remains unknown.
+daemon's selected paired connection and can pass a matching case session to a
+private worker. It remains a passive diagnostic. The separate
+`daemon-case-9b47 PAIRED_BT_ADDRESS CASE_ZIP BUDS_ZIP` mode first offers the
+original A3064 9B47 earbud package with a bumped advertised version to hold
+the Bluetooth link across a lid close. It serves at most 10% of the original
+FTAB and never stages the earbud offer; the hold expires after about 30
+minutes. Start with both earbuds in the open, USB-C-powered case. Wait for
+the hold to be ready and close only on the operator's signal. Once the case
+appears as downstream endpoint 1 and reports a valid active version, this
+mode offers the separately verified stock A3122 package. It serves the
+original ROSE payload. The opt-in case sender can also read a bounded
+`MTIC` or `CRSH` asset and confirm receipt before stock requests continue;
+one live `CRSH` receipt preceded stock requests, but causality remains
+unproven. `CRSH` is discarded after reading, and a receipt confirmation may
+allow the case to release it.
+When the case offers IM4M, the signer maps the captured fields as described
+above, requests a ticket from Apple, and offers the reply as a host-originated
+IM4M asset in the same UARP session. Parent staging requires the case to
+confirm the ticket. The normal earbud updater and Android do not enter this
+mode. Earlier live sessions exposed two parser errors: challenge fields were
+expected in the wrong metadata scope, then a
+successful Apple reply was rejected because it contained server metadata.
+Both parser paths and the resulting IM4M reply have been replayed offline,
+including the private Apple response. In the successful live session the case
+requested the complete reply, confirmed processing and staged the parent
+asset. Calvados acknowledged processing (`0x0F`), sent Apply Staged Assets
+(`0x0A`) on the same relay, and received `0x0B status=0, flags=1`. A new
+read-only Bluetooth session returned active case version 9.1.47.0, pending
+version 0.0.0.0 and last error 0/0. The challenge, request and ticket remain
+private.

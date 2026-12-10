@@ -51,11 +51,12 @@ class PublicMeasurements(unittest.TestCase):
 
 class LocalRequest(unittest.TestCase):
     @staticmethod
-    def asset(meta, tag=b"IM4M"):
-        size = 84 + len(meta)
-        header = struct.pack(">3I16x4I", 3, 44, size, 0, 0, 44, 40)
-        row = struct.pack(">I4s4I4I", 40, tag, 0, 0, 0, 0, 84, len(meta), size, 0)
-        return header + row + meta
+    def asset(meta, tag=b"IM4M", asset_meta=b""):
+        size = 84 + len(asset_meta) + len(meta)
+        header = struct.pack(">3I16x4I", 3, 44, size, 84 if asset_meta else 0,
+                             len(asset_meta), 44, 40)
+        row = struct.pack(">I4s4I4I", 40, tag, 0, 0, 0, 0, 84 + len(asset_meta), len(meta), size, 0)
+        return header + row + asset_meta + meta
 
     def test_only_public_comparisons_and_lengths_escape(self):
         from package import request_inventory
@@ -73,33 +74,76 @@ class LocalRequest(unittest.TestCase):
             self.assertEqual(block["measured_components"][key], matches)
             self.assertNotIn("private-marker", json.dumps(report))
 
-    def test_rap_decoding_uses_the_nonce_and_the_selected_payload_scope(self):
-        from package import im4m_device_parameters, tlvs
+    def test_rap_decoding_uses_split_asset_and_payload_scopes(self):
+        from package import im4m_device_parameters, im4m_sections, tlvs
         from check_capture import request_asset
         components = {"Rap," + name: {"Digest": hashlib.sha384(tag).digest()} for tag, name in NAMES.items()}
-        # Reuse the stock-shaped measurement rows; replace the test identity
-        # explicitly so the raw challenge and its hash cannot be interchanged.
+        # Reuse stock-shaped rows, then make the short wire nonce differ from
+        # the 32-byte value submitted by CoreUARP in the Rap request.
         blob = request_asset(components)
-        rows = b"".join(tlv(tag, value) for tag, value in tlvs(blob[84:])
-                        if tag in (0x88B29101, 0x88B29102, 0x88B29103, 0x88B29110))
+        rows = b"".join(tlv(tag, value) for tag, value in tlvs(im4m_sections(blob)[1])
+                        if tag in (0x88B29101, 0x88B29103, 0x88B29110))
+        parent = tlv(0x88B29102, b"\x00\x01")
         ecid = tlv(0x88B29106, bytes.fromhex("0102030405060708"))
-        nonce = tlv(0x88B29107, b"raw-challenge")
-        hashed = tlv(0x88B29108, b"different-digest")
-        mode = tlv(0x88B2910B, bytes(4))
-        asset = self.asset(rows + ecid + nonce + hashed + mode)
-        expected = {"Rap,ECID": 0x0102030405060708, "Rap,Nonce": b"raw-challenge", "Rap,ProductionMode": False}
+        nonce = tlv(0x88B29107, b"raw-case")
+        hashed = tlv(0x88B29108, bytes(range(32)))
+        security = tlv(0x88B2910A, b"\x00\x00\x00\x01")
+        production = tlv(0x88B2910B, bytes(4))
+        mode = security + production
+        live = tlv(0x88B29118, b"\x00")
+        identity = ecid + nonce + hashed + mode + live
+        asset = self.asset(rows + identity, asset_meta=parent)
+        expected_manifest = {key: value | {"ESEC": True, "EPRO": False, "Trusted": True}
+                             for key, value in components.items()}
+        expected = {"Rap,ECID": 0x0102030405060708, "Rap,Nonce": bytes(range(32)),
+                    "Rap,SecurityMode": True, "Rap,ProductionMode": False,
+                    "Rap,SocLiveNonce": False, "Manifest": expected_manifest}
         self.assertEqual(im4m_device_parameters(asset, components, 1), expected)
-        for extra in (ecid + hashed, nonce, ecid + nonce + nonce, ecid + tlv(0x88B29107, bytes(32)),
-                      nonce + tlv(0x88B29106, b"x"), ecid + nonce + tlv(0x88B2910A, bytes([0, 0, 0, 2])),
-                      ecid + nonce + tlv(0x88B29125, b"variant"), ecid + nonce + tlv(0x88B29135, b"x")):
+        for extra in (ecid + hashed + mode, nonce + hashed + mode,
+                      identity + nonce, ecid + tlv(0x88B29107, bytes(32)) + hashed + mode,
+                      ecid + tlv(0x88B29107, bytes.fromhex("1234567898765432")) + hashed + mode,
+                      ecid + tlv(0x88B29107, bytes.fromhex("7856341232547698")) + hashed + mode,
+                      ecid + nonce + tlv(0x88B29108, bytes(31)) + mode,
+                      ecid + nonce + tlv(0x88B29108, bytes(32)) + mode,
+                      nonce + hashed + tlv(0x88B29106, b"x") + mode,
+                      ecid + nonce + hashed + tlv(0x88B2910A, bytes([0, 0, 0, 2])) + production,
+                      ecid + nonce + hashed + mode + tlv(0x88B29118, b"\x02"),
+                      identity + live,
+                      identity + tlv(0x88B29125, b"variant"),
+                      identity + tlv(0x88B29135, b"x")):
             with self.subTest(length=len(extra)), self.assertRaises(ValueError):
-                im4m_device_parameters(self.asset(rows + extra), components, 1)
+                im4m_device_parameters(self.asset(rows + extra, asset_meta=parent), components, 1)
+        first = next(value for tag, value in tlvs(im4m_sections(blob)[1]) if tag == 0x88B29110)
+        original = tlv(0x88B29110, first)
+        for tag, bad in ((0x88B29114, b"\x00\x01"), (0x88B29115, b"\x01"),
+                         (0x88B29116, b"\x01"), (0x88B29117, b"\x00\x02")):
+            nested = b"".join(tlv(key, bad if key == tag else value)
+                              for key, value in tlvs(first))
+            malformed = rows.replace(original, tlv(0x88B29110, nested), 1)
+            with self.subTest(nested_tag=tag), self.assertRaises(ValueError):
+                im4m_device_parameters(self.asset(malformed + identity, asset_meta=parent), components, 1)
+        # A missing presence marker omits that component attribute; Trusted
+        # itself follows the nested boolean, including false.
+        nested = b"".join(tlv(key, b"\x00\x00" if key == 0x88B29117 else value)
+                          for key, value in tlvs(first) if key not in (0x88B29115, 0x88B29116))
+        sparse = rows.replace(original, tlv(0x88B29110, nested), 1)
+        decoded = im4m_device_parameters(self.asset(sparse + identity, asset_meta=parent), components, 1)
+        component = decoded["Manifest"]["Rap,RTKitOS"]
+        self.assertEqual(component, {"Digest": components["Rap,RTKitOS"]["Digest"], "Trusted": False})
+        for asset_meta, payload in ((b"", rows + parent + identity),
+                                    (parent, rows + parent + identity),
+                                    (parent + parent, rows + identity),
+                                    (tlv(0x88B29102, b"\x00\x02"), rows + identity),
+                                    (parent + tlv(0x88B29104, bytes(4)), rows + identity)):
+            with self.subTest(asset_metadata_bytes=len(asset_meta), payload_bytes=len(payload)):
+                with self.assertRaises(ValueError):
+                    im4m_device_parameters(self.asset(payload, asset_meta=asset_meta), components, 1)
         with self.assertRaises(ValueError):
             im4m_device_parameters(asset, components, 2)
         with self.assertRaises(ValueError):
             im4m_device_parameters(asset, components | {"Rap,RTKitOS": {"Digest": bytes(48)}}, 1)
         overlapped = bytearray(asset)
-        struct.pack_into(">II", overlapped, 28, 84, 8)
+        struct.pack_into(">II", overlapped, 28, 84 + len(parent), 8)
         with self.assertRaises(ValueError):
             im4m_device_parameters(overlapped, components, 1)
 

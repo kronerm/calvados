@@ -13,6 +13,26 @@ import sys
 # A relayed AACP frame fits within 4096 bytes. Bound the JSON metadata and
 # hexadecimal representation together; SOCK_SEQPACKET preserves each record.
 MAX_DATAGRAM = 16 * 1024
+MAX_RESPONSE = 1 << 20
+
+
+async def _send_response(channel, response, session):
+    """Send a bounded TSS reply as length-prefixed SOCK_SEQPACKET records.
+
+    R + total u32 + first bytes starts the reply; C + bytes continues it.
+    The owner must discard an incomplete reply on reset or channel closure.
+    """
+    if not isinstance(response, bytes) or not 0 < len(response) <= MAX_RESPONSE:
+        raise ValueError("invalid TSS reply size or type")
+    loop = asyncio.get_running_loop()
+    first = response[:MAX_DATAGRAM - 5]
+    if session.closed:
+        return
+    await loop.sock_sendall(channel, b"R" + struct.pack(">I", len(response)) + first)
+    for offset in range(len(first), len(response), MAX_DATAGRAM - 1):
+        if session.closed:
+            return
+        await loop.sock_sendall(channel, b"C" + response[offset:offset + MAX_DATAGRAM - 1])
 
 
 async def serve(channel, session):
@@ -35,9 +55,9 @@ async def serve(channel, session):
 
     async def obtain():
         await body_ready.wait()
-        # The daemon does not install a ticket. Keep even a successful
-        # response inside this worker and expose only a fixed-size outcome.
-        return (await session.obtain_response()) is not None
+        # The owner validates the complete response again before inserting its
+        # ticket into the challenge body retained on the same connection.
+        return await session.obtain_response()
 
     reader = asyncio.create_task(receive())
     signer = asyncio.create_task(obtain())
@@ -46,12 +66,16 @@ async def serve(channel, session):
         if reader in done:
             reader.result()
             return  # A close, reset or rescind wins over simultaneous completion.
-        if not session.closed and signer.result():
-            channel.send(b"ticket")
-    except (ValueError, KeyError, TypeError, RecursionError, struct.error, OSError, subprocess.SubprocessError):
-        if not session.closed:
+        response = signer.result()
+        if not session.closed and response is not None:
+            await _send_response(channel, response, session)
+    except (ValueError, KeyError, TypeError, RecursionError, struct.error, OSError, subprocess.SubprocessError) as error:
+        stage = getattr(error, "stage", b"")
+        if stage not in (b"C", b"P", b"B", b"T", b"V"):
+            stage = b""
+        if not session.closed or stage:
             try:
-                channel.send(b"refused")
+                channel.send(b"F" + stage)
             except OSError:
                 pass  # The daemon may already have retired the channel.
     finally:

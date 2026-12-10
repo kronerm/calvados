@@ -23,19 +23,30 @@ pub struct RapReplay {
     pub reply_bytes: usize,
 }
 
-/// Simulate the host file transformation with a saved request and TSS reply.
-/// Neither input is transmitted, and the reconstructed asset stays in memory.
-pub fn replay_rap_reply(request: impl Read, response: impl Read, parent: u16) -> Result<RapReplay> {
+/// Insert a parsed Rap ticket into the original dynamic IM4M request asset.
+///
+/// The request must belong to `parent` and match the supported one-payload
+/// ROSE layout. This validates framing and personalization fields, but cannot
+/// authenticate the ticket or establish that a device will accept it. The
+/// caller must bind both inputs to the same live case session.
+pub fn build_rap_reply(request: impl Read, response: impl Read, parent: u16) -> Result<Vec<u8>> {
     let mut template = Vec::new();
     request
         .take(MAX_ASSET as u64 + 1)
         .read_to_end(&mut template)?;
     ensure!(template.len() <= MAX_ASSET, "request asset too large");
     let ticket = read_rap_ticket(response)?;
-    let reply = fill_template(template, &ticket, parent)?;
+    fill_template(template, &ticket, parent)
+}
+
+/// Simulate the host file transformation with a saved request and TSS reply.
+/// Neither input is transmitted, and the reconstructed asset stays in memory.
+pub fn replay_rap_reply(request: impl Read, response: impl Read, parent: u16) -> Result<RapReplay> {
+    let reply = build_rap_reply(request, response, parent)?;
+    let ticket_bytes = sections(&reply)?.data.len();
     simulate_delivery(&reply, parent)?;
     Ok(RapReplay {
-        ticket_bytes: ticket.len(),
+        ticket_bytes,
         reply_bytes: reply.len(),
     })
 }
@@ -142,13 +153,13 @@ struct Sections<'a> {
     data: &'a [u8],
 }
 
-/// Support a contiguous v3 header, payload row, asset/payload metadata, and
+/// Support contiguous v2/v3 headers, payload row, asset/payload metadata, and
 /// a final data section. Refuse unaccounted/padded or overlapping sections
 /// rather than relocating opaque contents when the ticket changes the size.
 fn sections(bytes: &[u8]) -> Result<Sections<'_>> {
     ensure!(
         bytes.len() >= METADATA
-            && word(bytes, 0) == 3
+            && matches!(word(bytes, 0), 2 | 3)
             && word(bytes, 4) == HEADER
             && word(bytes, 8) == bytes.len()
             && word(bytes, 36) == HEADER
@@ -231,16 +242,13 @@ fn check_template(parts: &Sections<'_>, parent: u16) -> Result<()> {
         "expected a request with an empty payload"
     );
     let mut asset = parts.asset_metadata;
-    let mut seen = BTreeSet::new();
-    while !asset.is_empty() {
-        let (tag, _) = field(&mut asset)?;
-        ensure!(
-            seen.insert(tag) && tag >> 8 != 0x88b291,
-            "ambiguous asset metadata"
-        );
-    }
+    let (tag, value) = field(&mut asset)?;
+    ensure!(
+        asset.is_empty() && tag == 0x88b2_9102 && value == parent.to_be_bytes(),
+        "invalid ROSE parent asset metadata"
+    );
     let mut payload = parts.payload_metadata;
-    seen.clear();
+    let mut seen = BTreeSet::new();
     let mut measured = BTreeSet::new();
     while !payload.is_empty() {
         let (tag, value) = field(&mut payload)?;
@@ -254,7 +262,8 @@ fn check_template(parts: &Sections<'_>, parent: u16) -> Result<()> {
         ensure!(seen.insert(tag), "duplicate payload metadata");
         let valid = match tag {
             0x88b2_9101 => value == b"ROSE",
-            0x88b2_9102 => value == parent.to_be_bytes(),
+            // The parent belongs exclusively to asset metadata.
+            0x88b2_9102 => false,
             0x88b2_9103 => value == b"Rap",
             0x88b2_9104 | 0x88b2_9105 | 0x88b2_9109 => value.len() == 4,
             0x88b2_910a | 0x88b2_910b => matches!(value, [0, 0, 0, 0 | 1]),
@@ -268,15 +277,9 @@ fn check_template(parts: &Sections<'_>, parent: u16) -> Result<()> {
         ensure!(valid, "unsupported ROSE personalization metadata");
     }
     ensure!(
-        [
-            0x88b2_9101,
-            0x88b2_9102,
-            0x88b2_9103,
-            0x88b2_9106,
-            0x88b2_9107
-        ]
-        .iter()
-        .all(|tag| seen.contains(tag))
+        [0x88b2_9101, 0x88b2_9103, 0x88b2_9106, 0x88b2_9107]
+            .iter()
+            .all(|tag| seen.contains(tag))
             && measured.len() == 3,
         "incomplete ROSE request metadata"
     );
@@ -319,7 +322,6 @@ mod tests {
     fn metadata() -> Vec<u8> {
         let mut bytes = [
             tlv(0x88b2_9101, b"ROSE"),
-            tlv(0x88b2_9102, &[0, 7]),
             tlv(0x88b2_9103, b"Rap"),
             tlv(0x88b2_9106, &71u64.to_be_bytes()),
             tlv(0x88b2_9107, b"private-challenge"),
@@ -383,7 +385,7 @@ mod tests {
 
     #[test]
     fn supplied_ticket_becomes_payload_data_and_all_metadata_survives() {
-        let common = tlv(0x100, b"retained asset metadata");
+        let common = tlv(0x88b2_9102, &[0, 7]);
         let fields = metadata();
         let ticket = b"private-ticket";
         let expected = encoded(&common, &fields, ticket);
@@ -392,8 +394,19 @@ mod tests {
             request[76..80].copy_from_slice(&empty_offset.to_be_bytes());
             assert_eq!(fill_template(request.clone(), ticket, 7).unwrap(), expected);
         }
+        // The A3122 uses v2 with a zero data offset for its empty request.
+        let mut v2_request = request.clone();
+        v2_request[0..4].copy_from_slice(&2u32.to_be_bytes());
+        v2_request[76..80].copy_from_slice(&0u32.to_be_bytes());
+        let mut v2_expected = expected.clone();
+        v2_expected[0..4].copy_from_slice(&2u32.to_be_bytes());
+        assert_eq!(fill_template(v2_request, ticket, 7).unwrap(), v2_expected);
         let xml =
             b"<plist><dict><key>Rap,Ticket</key><data>cHJpdmF0ZS10aWNrZXQ=</data></dict></plist>";
+        assert_eq!(
+            build_rap_reply(request.as_slice(), xml.as_slice(), 7).unwrap(),
+            expected
+        );
         let report = replay_rap_reply(request.as_slice(), xml.as_slice(), 7).unwrap();
         assert_eq!(
             (report.ticket_bytes, report.reply_bytes),
@@ -410,9 +423,19 @@ mod tests {
     #[test]
     fn inconsistent_duplicate_or_ambiguous_templates_are_rejected() {
         let fields = metadata();
-        let common = tlv(0x120, b"instance metadata");
+        let common = tlv(0x88b2_9102, &[0, 7]);
         let request = encoded(&common, &fields, &[]);
         assert!(fill_template(request.clone(), b"x", 8).is_err());
+        for invalid_asset in [
+            Vec::new(),
+            tlv(0x88b2_9102, &[0, 8]),
+            tlv(0x88b2_9102, &[7]),
+            tlv(0x120, b"instance metadata"),
+            [common.clone(), common.clone()].concat(),
+            [common.clone(), tlv(0x120, b"extra metadata")].concat(),
+        ] {
+            assert!(fill_template(encoded(&invalid_asset, &fields, &[]), b"x", 7).is_err());
+        }
         assert!(fill_template(encoded(&common, &fields, b"old ticket"), b"x", 7).is_err());
         for pos in [0, 4, 8, 28, 32, 36, 40, 44, 48, 68, 72, 76, 80] {
             let mut bad = request.clone();
@@ -431,7 +454,6 @@ mod tests {
         ] {
             let bad = encoded(&common, &[fields.clone(), extra.clone()].concat(), &[]);
             assert!(fill_template(bad, b"x", 7).is_err());
-            assert!(fill_template(encoded(&extra, &fields, &[]), b"x", 7).is_err());
         }
         for (needle, replacement) in [(0x88b2_9107u32, 0x88b2_9108u32), (0x88b2_9106, 0x88b2_91ee)]
         {

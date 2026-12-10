@@ -14,6 +14,7 @@ def check_device_request(binary, measured, components):
     device = {"Rap,BoardID": 3, "Rap,ChipID": 7, "Rap,ECID": (1 << 63) + 1,
               "Rap,Nonce": b"synthetic-challenge", "Rap,ProductionMode": False,
               "Rap,SecurityDomain": 1, "Rap,SecurityMode": True,
+              "Rap,SocLiveNonce": False,
               "Rap,FdrRootCaDigest": bytes(range(48))}
     ignored = {"Rap,NonceHash": b"hash-only", "@Rap,Ticket": False,
                "Rap,RTKitOS": {"Digest": b"wrong"}, "Unknown": "private-marker"}
@@ -40,6 +41,23 @@ def check_device_request(binary, measured, components):
                 {k: v for k, v in in_memory.items() if k.startswith("Rap,")} != expected):
             raise ValueError("in-memory native request did not preserve the selected fields")
 
+        dynamic = {key: value | {"ESEC": True, "EPRO": False, "Trusted": True}
+                   for key, value in components.items()}
+        generated = plistlib.loads(rap_request_bytes(components, device | {"Manifest": dynamic}, binary))
+        if ({k: v for k, v in generated.items() if k.startswith("Rap,")} != dynamic | device
+                or any(type(generated[key][flag]) is not bool for key in dynamic
+                       for flag in ("ESEC", "EPRO", "Trusted"))):
+            raise ValueError("dynamic measurement attributes were not copied")
+        for bad in (dynamic | {"Rap,RTKitOS": dynamic["Rap,RTKitOS"] | {"ESEC": 1}},
+                    dynamic | {"Rap,RTKitOS": dynamic["Rap,RTKitOS"] | {"Other": True}},
+                    dynamic | {"Rap,RTKitOS": dynamic["Rap,RTKitOS"] | {"Digest": bytes(48)}}):
+            try:
+                rap_request_bytes(components, device | {"Manifest": bad}, binary)
+            except ValueError:
+                pass
+            else:
+                raise ValueError("invalid dynamic measurement accepted")
+
         nonce = {"Rap,Nonce": device["Rap,Nonce"]}
         ecid = {"Rap,ECID": device["Rap,ECID"]}
         invalid = [ecid, nonce, ecid | {"Rap,NonceHash": b"hash-only"},
@@ -64,7 +82,9 @@ def check_device_request(binary, measured, components):
         params.write_bytes(plistlib.dumps(device, fmt=plistlib.FMT_BINARY))
         replaced = Path(tmp) / "invalid-components.plist"
         for manifest in [{}, components | {"Rap,ECID": 3},
-                         components | {"Rap,RTKitOS": {"Digest": b"short"}}]:
+                         components | {"Rap,RTKitOS": {"Digest": b"short"}},
+                         components | {"Rap,RTKitOS": components["Rap,RTKitOS"] | {"ESEC": 1}},
+                         components | {"Rap,RTKitOS": components["Rap,RTKitOS"] | {"Other": True}}]:
             replaced.write_bytes(plistlib.dumps(manifest))
             result = subprocess.run([binary, "--device-request", replaced, params],
                                     capture_output=True, timeout=5)

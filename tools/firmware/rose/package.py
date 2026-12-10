@@ -159,7 +159,7 @@ def im4m_sections(blob):
 
 
 def request_metadata(metadata, components):
-    fields, matched = {}, {}
+    fields, matched, rows = {}, {}, {}
     for tag, value in tlvs(metadata):
         if tag != 0x88B29110:
             if tag in fields:
@@ -175,7 +175,8 @@ def request_metadata(metadata, components):
             raise ValueError("duplicate request component")
         matched[key] = (row.get(0x88B29112) == name.encode() and
                         row.get(0x88B29113) == components[key]["Digest"])
-    return fields, matched
+        rows[key] = row
+    return fields, matched, rows
 
 
 def request_inventory(blob, components):
@@ -183,7 +184,7 @@ def request_inventory(blob, components):
     asset, payload, data_size = im4m_sections(blob)
 
     def report(metadata):
-        fields, matched = request_metadata(metadata, components)
+        fields, matched, _ = request_metadata(metadata, components)
         result = {"field_sizes": {k: len(v) for k, v in fields.items()}, "measured_components": matched}
         if 0x88B29101 in fields:
             result["declares_ROSE"] = fields[0x88B29101] == b"ROSE"
@@ -201,23 +202,31 @@ def request_inventory(blob, components):
 def im4m_device_parameters(blob, components, parent):
     """Decode the supported ROSE request profile from a previously received body."""
     asset, payload, data_size = im4m_sections(blob)
-    fields, matches = request_metadata(payload, components)
-    common, common_matches = request_metadata(asset, components)
-    if (not 0 <= parent <= 0xffff or fields.get(0x88B29102) != parent.to_bytes(2, "big")
+    fields, matches, rows = request_metadata(payload, components)
+    common, common_matches, _ = request_metadata(asset, components)
+    if (not 0 <= parent <= 0xffff or common.get(0x88B29102) != parent.to_bytes(2, "big")
             or fields.get(0x88B29101) != b"ROSE" or fields.get(0x88B29103) != b"Rap"):
         raise ValueError("IM4M component, prefix or parent mismatch")
     if matches != dict.fromkeys(components, True):
         raise ValueError("IM4M measurements do not identify the selected stock components")
-    # Identity belongs to this payload. Never combine fields from different
-    # scopes or reinterpret an ECIDData blob, nonce hash, or response as a request.
-    if (data_size or common_matches or any(tag >> 8 == 0x88B291 for tag in common)
+    # The parent ID belongs to asset metadata; the challenge belongs to the payload.
+    # Never merge scopes or reinterpret an ECIDData blob, nonce hash, or response.
+    if (data_size or common_matches or set(common) != {0x88B29102} or 0x88B29102 in fields
             or fields.keys() & {0x88B29125, 0x88B29126, 0x88B29130, 0x88B29135}):
         raise ValueError("unsupported IM4M request profile")
     ecid = fields.get(0x88B29106, b"")
-    nonce = fields.get(0x88B29107, b"")
-    if len(ecid) != 8 or not any(ecid) or not any(nonce):
-        raise ValueError("missing numeric ECID or original nonce")
-    device = {"Rap,ECID": int.from_bytes(ecid, "big"), "Rap,Nonce": nonce}
+    raw_nonce = fields.get(0x88B29107, b"")
+    nonce_hash = fields.get(0x88B29108, b"")
+    if (len(ecid) != 8 or not any(ecid) or len(raw_nonce) != 8 or not any(raw_nonce)
+            or len(nonce_hash) != 32 or not any(nonce_hash)):
+        raise ValueError("missing ECID, original nonce or nonce hash")
+    # A3122 STFW substitutes these diagnostic words when the real boot nonce
+    # is empty. Reject both wire and memory byte orders before asking Apple.
+    if raw_nonce in (bytes.fromhex("1234567898765432"), bytes.fromhex("7856341232547698")):
+        raise ValueError("diagnostic nonce is not a signing challenge")
+    # CoreUARP's dynamic IM4M path submits NonceHash as Rap,Nonce. The short
+    # raw nonce is checked above but is not the Tatsu request's nonce value.
+    device = {"Rap,ECID": int.from_bytes(ecid, "big"), "Rap,Nonce": nonce_hash}
     # CoreUARP 25G76 stores these metadata integers as big-endian uint32.
     optional = {0x88B29104: "BoardID", 0x88B29105: "ChipID", 0x88B29109: "SecurityDomain",
                 0x88B2910A: "SecurityMode", 0x88B2910B: "ProductionMode"}
@@ -233,14 +242,38 @@ def im4m_device_parameters(blob, components, parent):
                 raise ValueError("invalid personalization boolean")
             value = bool(value)
         device["Rap," + name] = value
+    if 0x88B29118 in fields:
+        live = fields[0x88B29118]
+        if len(live) != 1 or live[0] not in (0, 1):
+            raise ValueError("invalid SocLiveNonce flag")
+        device["Rap,SocLiveNonce"] = bool(live[0])
+    manifest = {}
+    for key, row in rows.items():
+        if row.get(0x88B29114) != b"\x00\x02":
+            raise ValueError("unsupported ROSE measurement hash")
+        entry = {"Digest": components[key]["Digest"]}
+        for tag, name, source in ((0x88B29115, "ESEC", "Rap,SecurityMode"),
+                                  (0x88B29116, "EPRO", "Rap,ProductionMode")):
+            if tag in row:
+                if len(row[tag]) != 2 or source not in device:
+                    raise ValueError("incomplete ROSE measurement mode")
+                entry[name] = device[source]
+        if 0x88B29117 in row:
+            trusted = row[0x88B29117]
+            if len(trusted) != 2 or int.from_bytes(trusted, "big") not in (0, 1):
+                raise ValueError("invalid ROSE trusted flag")
+            entry["Trusted"] = bool(int.from_bytes(trusted, "big"))
+        manifest[key] = entry
+    device["Manifest"] = manifest
     return device
 
 
-# A type inventory of the fields copied by libtatsu's Rose-specific builder.
-# NonceHash is reported independently if present. It cannot stand in for Nonce.
+# A type inventory of Rose request fields. The native helper copies
+# SocLiveNonce because the current libtatsu Rose builder does not.
 PARAMETERS = {
     "BoardID": int, "ChipID": int, "ECID": int, "Nonce": bytes, "NonceHash": bytes,
-    "ProductionMode": bool, "SecurityDomain": int, "SecurityMode": bool, "FdrRootCaDigest": bytes,
+    "ProductionMode": bool, "SecurityDomain": int, "SecurityMode": bool,
+    "SocLiveNonce": bool, "FdrRootCaDigest": bytes,
 }
 
 
@@ -285,13 +318,24 @@ def prepare_rap(archive, device_file, builder, output, parent=None):
     else:
         try:
             device = plistlib.loads(raw, dict_type=UniqueKeys)
-        except Exception as exc:
+        except Exception:
             # A plist parser can include the actual field value in its exception.
-            raise ValueError("invalid device parameter dictionary") from exc
+            raise ValueError("invalid device parameter dictionary") from None
     return build_rap_request(components, device, builder, output)
 
 
 def _native_rap_request(components, device, builder, scratch=None):
+    manifest = device.get("Manifest", components)
+    if not isinstance(manifest, dict) or manifest.keys() != components.keys():
+        raise ValueError("invalid ROSE request manifest")
+    for key, entry in manifest.items():
+        if (not isinstance(entry, dict) or entry.get("Digest") != components[key]["Digest"]
+                or set(entry) - {"Digest", "ESEC", "EPRO", "Trusted"}
+                or any(type(entry[name]) is not bool for name in ("ESEC", "EPRO", "Trusted")
+                       if name in entry)
+                or ("ESEC" in entry and entry["ESEC"] != device.get("Rap,SecurityMode"))
+                or ("EPRO" in entry and entry["EPRO"] != device.get("Rap,ProductionMode"))):
+            raise ValueError("invalid ROSE request measurement")
     fields = field_inventory(device)
     selected = {}
     for key, state in fields.items():
@@ -304,7 +348,7 @@ def _native_rap_request(components, device, builder, scratch=None):
         raise ValueError("a device ECID and nonce are required")
 
     # libplist needs a canonical binary encoding of bounded device integers.
-    inputs = (("measurements.plist", plistlib.dumps(components)),
+    inputs = (("measurements.plist", plistlib.dumps(manifest)),
               ("device.bplist", plistlib.dumps(selected, fmt=plistlib.FMT_BINARY)))
     args = [builder.resolve(), "--device-request"]
     inherited = []
@@ -329,10 +373,13 @@ def _native_rap_request(components, device, builder, scratch=None):
         request = plistlib.loads(built.stdout, dict_type=UniqueKeys)
     except Exception:
         raise ValueError("native Rose builder returned an invalid plist") from None
-    expected = components | selected
+    expected = manifest | selected
     if (not isinstance(request, dict) or request.get("@Rap,Ticket") is not True or
             {k: v for k, v in request.items() if k.startswith("Rap,")} != expected or
-            any(type(request[k]) is not type(v) for k, v in selected.items())):
+            any(type(request[k]) is not type(v) for k, v in selected.items()) or
+            any(not isinstance(request.get(key), dict) or request[key].keys() != entry.keys() or
+                any(type(request[key][name]) is not type(value) for name, value in entry.items())
+                for key, entry in manifest.items())):
         raise ValueError("native request differs from the selected inputs")
     return built.stdout, sorted(selected)
 

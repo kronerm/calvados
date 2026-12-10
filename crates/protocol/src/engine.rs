@@ -368,6 +368,13 @@ struct Uarp {
     id: u16,
 }
 
+impl Uarp {
+    fn next_id(&mut self) -> u16 {
+        self.id = self.id.wrapping_add(1).max(1);
+        self.id
+    }
+}
+
 /// The session's running-version query.
 #[derive(Debug, Clone, Copy)]
 enum VersionQuery {
@@ -514,6 +521,15 @@ impl Engine {
         if let Some(session) = self.session_mut() {
             session.uarp.identify_case = enabled;
         }
+    }
+
+    /// Reserve an outer UARP message ID for an explicitly selected case
+    /// session. The caller must send its relayed message on this connection.
+    pub fn next_case_message_id(&mut self, now: Instant) -> Option<u16> {
+        if !self.uarp_ready(now) {
+            return None;
+        }
+        Some(self.session_mut()?.uarp.next_id())
     }
 
     /// The AACP session ended. Unless both buds were put away (the case
@@ -1416,6 +1432,54 @@ impl Engine {
         Ok(self.tell_update(UpdateStatus::Downloading))
     }
 
+    /// Begin the deliberately incomplete earbud offer that keeps the primary
+    /// connected across a lid close. The caller supplies a verified Pro 3
+    /// package; the bumped version is never stageable and only the first
+    /// tenth of its FTAB can be served. The separate case transfer owns its
+    /// own asset and must cancel this hold when it ends.
+    pub fn start_case_relay_hold(
+        &mut self,
+        package: Package,
+        now: Instant,
+    ) -> Result<Vec<Effect>, Refusal> {
+        if !self.is_connected() {
+            return Err(Refusal::NotConnected);
+        }
+        if !matches!(
+            self.state.firmware.model.as_deref(),
+            Some("A3063" | "A3064")
+        ) {
+            return Err(Refusal::WrongModel);
+        }
+        if self.update_status().is_some_and(UpdateStatus::is_active) {
+            return Err(Refusal::Running);
+        }
+        let release = Release {
+            version: package.version(),
+            build: String::new(),
+            package: None,
+            id: None,
+        };
+        self.may_start(&release, Goal::HoldCaseRelay)?;
+        let held = package.bumped();
+        tracing::info!(offered = %held.version(), "case relay: holding the primary without staging it");
+        self.update = Some(Update::Running(Updater::new(
+            held,
+            Goal::HoldCaseRelay,
+            now,
+        )));
+        if let Some(session) = self.session_mut() {
+            session.told = None;
+        }
+        let told = self.tell_update(UpdateStatus::Offered);
+        Ok(told.into_iter().chain(self.settle_uarp(now)).collect())
+    }
+
+    /// True only after the primary has pulled up to the non-stageable cap.
+    pub fn case_relay_hold_ready(&self) -> bool {
+        matches!(&self.update, Some(Update::Running(updater)) if updater.case_relay_hold_ready())
+    }
+
     fn may_update(&self, release: Option<Release>, goal: Goal) -> Result<Release, Refusal> {
         if !self.is_connected() {
             return Err(Refusal::NotConnected);
@@ -1440,7 +1504,7 @@ impl Engine {
             Err(Refusal::PeerRunning)
         } else {
             match (update::check(&self.state, release), goal) {
-                (Err(Refusal::NotNewer), Goal::ProbeCase) => Ok(()),
+                (Err(Refusal::NotNewer), Goal::ProbeCase | Goal::HoldCaseRelay) => Ok(()),
                 (checked, _) => checked,
             }
         }
@@ -1468,7 +1532,8 @@ impl Engine {
                     .map(|()| package)
             })
             .map(|package| match goal {
-                Goal::ProbeCase if self.state.firmware.older_than(&release) != Some(true) => {
+                Goal::ProbeCase | Goal::HoldCaseRelay
+                    if self.state.firmware.older_than(&release) != Some(true) => {
                     let bumped = package.bumped();
                     tracing::info!(offered = %bumped.version(), "case probe: nothing newer, offering the latest as the next release");
                     bumped
@@ -1669,8 +1734,7 @@ impl Engine {
                 let Some(session) = self.session_mut() else {
                     return Vec::new();
                 };
-                session.uarp.id = session.uarp.id.wrapping_add(1);
-                let ack = Message::DownstreamAddedAck { id }.encode(session.uarp.id);
+                let ack = Message::DownstreamAddedAck { id }.encode(session.uarp.next_id());
                 // The case tunnels through the primary only while we hold the
                 // pods across a lid close: ask its version (docs/case.md).
                 let identify_case = id == uarp::CASE && session.uarp.identify_case;
@@ -1680,12 +1744,11 @@ impl Engine {
                     .flatten()
                     .chain(identify_case.then(uarp::case_model_query))
                     .map(|message| {
-                        session.uarp.id = session.uarp.id.wrapping_add(1);
                         Message::Relay {
                             downstream: id,
                             message: &message,
                         }
-                        .encode(session.uarp.id)
+                        .encode(session.uarp.next_id())
                     });
                 std::iter::once(ack)
                     .chain(query)
@@ -3282,6 +3345,58 @@ mod tests {
         }
 
         #[test]
+        fn case_message_ids_share_discovery_counter_and_reset_with_session() {
+            let mut opening = engine();
+            assert_eq!(opening.next_case_message_id(now()), None);
+            opening.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), now());
+            settle(&mut opening, now());
+            assert_eq!(
+                opening.next_case_message_id(now()),
+                None,
+                "settle hold is active"
+            );
+
+            let mut e = ready();
+            e.set_case_model_query(true);
+            let messages = uarp(&from_pods(&mut e, 0x17, &[0, 1], later()));
+            let ids = messages
+                .iter()
+                .map(|message| u16::from_be_bytes([message[4], message[5]]))
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [1, 2, 3, 4, 5]);
+            assert_eq!(e.next_case_message_id(later()), Some(6));
+            let other = uarp(&from_pods(&mut e, 0x17, &[0, 2], later()));
+            assert_eq!(&other[0][4..6], &7u16.to_be_bytes());
+
+            let peer = e.pods().unwrap();
+            e.disconnected(later());
+            assert_eq!(e.next_case_message_id(later()), None);
+            e.connected(peer, later());
+            assert_eq!(e.next_case_message_id(later()), None);
+            e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), later());
+            settle(&mut e, later());
+            assert_eq!(e.next_case_message_id(later() + UARP_SETTLE), Some(1));
+            e.session_mut().unwrap().uarp.id = u16::MAX;
+            assert_eq!(e.next_case_message_id(later() + UARP_SETTLE), Some(1));
+        }
+
+        #[test]
+        fn case_message_id_waits_for_primary_change_to_settle() {
+            let mut e = ready();
+            assert_eq!(e.next_case_message_id(later()), Some(1));
+            e.handle(
+                Packet::PrimaryBud(PrimaryBud {
+                    bud: Bud::Right,
+                    active: true,
+                    peer: true,
+                }),
+                later(),
+            );
+            assert_eq!(e.next_case_message_id(later()), None);
+            assert_eq!(e.next_case_message_id(later() + UARP_SETTLE), Some(2));
+        }
+
+        #[test]
         fn a_case_probe_ends_once_the_case_answered() {
             let mut e = ready();
             e.set_case_model_query(true);
@@ -3313,6 +3428,47 @@ mod tests {
                 e.update_status(),
                 Some(UpdateStatus::Failed(Failure::Cancelled))
             );
+        }
+
+        #[test]
+        fn case_relay_hold_is_explicit_and_survives_the_case_version_reply() {
+            let mut e = ready();
+            assert_eq!(
+                e.start_case_relay_hold(package(), later()),
+                Err(Refusal::WrongModel)
+            );
+            e.state.firmware.model = Some("A3064".into());
+            let fx = e.start_case_relay_hold(package(), later()).unwrap();
+            assert_eq!(kinds(&fx), [0x00, 0x01, 0x05]);
+            let offer = &uarp(&fx)[2];
+            assert_eq!(&offer[22..26], &349u32.to_be_bytes());
+            assert!(!e.case_relay_hold_ready());
+
+            let cap = package().ftab().start;
+            let request = [
+                &1u16.to_be_bytes()[..],
+                &cap.to_be_bytes(),
+                &4u16.to_be_bytes(),
+            ]
+            .concat();
+            from_pods(&mut e, 0x06, &request, later());
+            assert!(!e.case_relay_hold_ready(), "the offer needs an echo");
+            from_pods(&mut e, 0x0d, &[0, 0, 0, 0, 0, 1, 0, 1], later());
+            assert!(e.case_relay_hold_ready());
+
+            let info = [
+                &[0, 4, 0, 26, 0, 3, 0, 0, 0, 0, 0, 5, 0, 0, 0, 16][..],
+                &[0; 16],
+            ]
+            .concat();
+            let fx = from_pods(&mut e, 0x1b, &[&[0, 1][..], &info].concat(), later());
+            assert!(
+                kinds(&fx).is_empty(),
+                "the case version cannot cancel this hold"
+            );
+            assert!(e.case_relay_hold_ready());
+            assert_eq!(kinds(&e.cancel_update()), [0x0c]);
+            assert!(!e.case_relay_hold_ready());
         }
 
         #[test]

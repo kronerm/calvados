@@ -15,6 +15,9 @@ use crate::dbus::{self, WireComponent, WirePeerUpdate, WireUpdate};
 
 const USAGE: &str = "\
 usage: calvados                      run the daemon
+       calvados daemon-rap PEER CASE_ZIP     observe a selected A3122 session
+       calvados daemon-case-9b47 PEER CASE_ZIP BUDS_ZIP
+                                    offer stock 9B47 to an identified A3122
        calvados watch                print the state as JSON, one line per change
        calvados set auto-switch|auto-connect on|off|toggle
        calvados set noise anc|transparency|adaptive|next
@@ -133,10 +136,11 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
                 String::from_utf8_lossy(tag)
             );
         }
-        anyhow::ensure!(
-            requirements.is_empty(),
-            "case update unavailable: UARP ticket exchange is not implemented"
-        );
+        if !requirements.is_empty() {
+            println!(
+                "The live case update also needs a case-originated IM4M challenge and an Apple Rap response"
+            );
+        }
         return Ok(());
     }
     let bus = zbus::Connection::session().await?;

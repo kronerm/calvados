@@ -14,7 +14,7 @@ use protocol::superbinary::Package;
 
 mod catalog;
 mod rap;
-pub use rap::{RapReplay, read_rap_ticket, replay_rap_reply};
+pub use rap::{RapReplay, build_rap_reply, read_rap_ticket, replay_rap_reply};
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -256,17 +256,33 @@ impl Seek for Ranges<'_> {
 /// The A3064 manifest names the same product and release. Verify the catalog
 /// measurement before trusting ZIP sizes or payload metadata.
 pub fn a3122_9b47_archive(path: &Path) -> anyhow::Result<Package> {
+    verified_archive(
+        path,
+        12_531_641,
+        "3ad0de779ca60540795e96388d29193ff7963be3f24b832d2cb711b2a5046201",
+    )
+}
+
+/// The corresponding original A3064 9B47 archive is used only to hold the
+/// primary earbud's link while the separate A3122 transfer runs.
+pub fn a3064_9b47_archive(path: &Path) -> anyhow::Result<Package> {
+    verified_archive(
+        path,
+        12_531_705,
+        "cbfe1a82638fbc9a52f0f054b730bbc158fcf10745a68cb0dc705622ed1e9b2a",
+    )
+}
+
+fn verified_archive(path: &Path, size: u64, measurement: &str) -> anyhow::Result<Package> {
     use sha2::{Digest, Sha256};
 
-    const SIZE: u64 = 12_531_641;
-    const MEASUREMENT: &str = "3ad0de779ca60540795e96388d29193ff7963be3f24b832d2cb711b2a5046201";
     let mut bytes = Vec::new();
     std::fs::File::open(path)?
-        .take(SIZE + 1)
+        .take(size + 1)
         .read_to_end(&mut bytes)?;
     anyhow::ensure!(
-        bytes.len() as u64 == SIZE && format!("{:x}", Sha256::digest(&bytes)) == MEASUREMENT,
-        "archive does not match Apple's A3122 9B47 catalog measurement"
+        bytes.len() as u64 == size && format!("{:x}", Sha256::digest(&bytes)) == measurement,
+        "archive does not match Apple's 9B47 catalog measurement"
     );
     Ok(Package::parse(unzip(&bytes)?)?)
 }

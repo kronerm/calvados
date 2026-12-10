@@ -1,17 +1,28 @@
-//! Optional, read-only consumer of one selected Bluetooth connection. Only
-//! a firmware descriptor actually sent by this controller can open a worker.
-//! The worker has no handle to BlueZ or to the accessory's socket.
-use std::io;
+//! One selected Bluetooth connection for the A3122 diagnostic or the explicit
+//! stock case update. The signer has no handle to BlueZ or the AACP socket.
+use std::io::{self, Write as _};
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::net::UnixDatagram;
 use std::os::unix::process::CommandExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, Ordering},
+};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
 use protocol::aacp::{Bud, Packet};
+use protocol::engine::{Effect, Engine};
+use protocol::firmware::ExactVersion;
+use protocol::superbinary::Package;
+use protocol::uarp::{
+    self,
+    case_apply::{ApplyResponse, CaseApply},
+    case_transfer::{CaseTransfer, Im4mOffer, Phase},
+};
 use serde_json::{Value, json};
 
 use crate::rose_trace::{Direction, Observer, sent_uarp};
@@ -19,18 +30,86 @@ use crate::rose_trace::{Direction, Observer, sent_uarp};
 const ROSE_START: u32 = 15_758_161;
 const FIRST_READ: u16 = 206;
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const APPLY_TIMEOUT: Duration = Duration::from_secs(30);
+const SIGN_KEEPALIVE: Duration = Duration::from_secs(5);
+const TRANSFER_LOG_STEP: u64 = 256 * 1024;
+const MAX_RESPONSE: usize = 1 << 20;
+const MAX_DATAGRAM: usize = 16 * 1024;
+
+/// A one-shot local diagnostic. The real challenge includes device identifiers,
+/// so the path must be explicit and the new file accessible only to its owner.
+fn capture_im4m_challenge(path: &Path, body: &[u8]) -> io::Result<()> {
+    if !path.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "capture path is not absolute",
+        ));
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)?;
+    file.write_all(body)?;
+    file.sync_all()
+}
+
+fn signer_failure_stage(code: u8) -> Option<&'static str> {
+    match code {
+        b'C' => Some("IM4M capture"),
+        b'P' => Some("IM4M parameter parsing"),
+        b'B' => Some("Rap request construction"),
+        b'T' => Some("Apple TSS request"),
+        b'V' => Some("Rap response validation"),
+        _ => None,
+    }
+}
 
 pub(super) struct Config {
     pub peer: bluer::Address,
+    update_case: bool,
     archive: PathBuf,
+    buds_archive: Option<PathBuf>,
+    package: Arc<Package>,
     worker: PathBuf,
     builder: PathBuf,
     descriptor: [u8; 30],
     prefix: [u8; FIRST_READ as usize],
+    /// One explicit firmware attempt per daemon invocation, even if the case
+    /// reattaches before its running version changes.
+    attempted: AtomicBool,
 }
 
 impl Config {
     pub fn new(peer: bluer::Address, archive: &Path) -> Result<Self> {
+        Self::with_mode(peer, archive, None, false)
+    }
+
+    pub fn new_case_update(peer: bluer::Address, archive: &Path, buds: &Path) -> Result<Self> {
+        let buds = buds.canonicalize()?;
+        firmware_fetch::a3064_9b47_archive(&buds)?;
+        let config = Self::with_mode(peer, archive, Some(buds), true)?;
+        ensure!(
+            config.worker.is_file() && config.builder.is_file(),
+            "Rap helper and native builder must be installed beside calvados"
+        );
+        Ok(config)
+    }
+
+    fn with_mode(
+        peer: bluer::Address,
+        archive: &Path,
+        buds_archive: Option<PathBuf>,
+        update_case: bool,
+    ) -> Result<Self> {
+        // The helper and builder must come from the same installation prefix
+        // as this executable. This also permits an unprivileged user install.
+        let executable = std::env::current_exe()?;
+        let prefix = executable
+            .parent()
+            .and_then(Path::parent)
+            .context("calvados executable is not in a bin directory")?;
+        let rap = prefix.join("lib/calvados/rap");
         let archive = archive.canonicalize()?;
         let package = firmware_fetch::a3122_9b47_archive(&archive)?;
         let descriptor = package.offer(0).encode(0)[6..].try_into()?;
@@ -40,22 +119,33 @@ impl Config {
             .try_into()?;
         Ok(Self {
             peer,
+            update_case,
             archive,
-            worker: "/usr/lib/calvados/rap/daemon_signer.py".into(),
-            builder: "/usr/lib/calvados/rap/rose-builder".into(),
+            buds_archive,
+            package: Arc::new(package),
+            worker: rap.join("daemon_signer.py"),
+            builder: rap.join("rose-builder"),
             descriptor,
             prefix,
+            attempted: AtomicBool::new(false),
         })
     }
 
     pub fn selects(&self, address: bluer::Address, paired: bool) -> bool {
         paired && self.peer == address
     }
+
+    pub fn updates_case(&self) -> bool {
+        self.update_case
+    }
 }
 
 struct Worker {
     child: Child,
     socket: UnixDatagram,
+    response: Option<(usize, Vec<u8>)>,
+    ready_response: Option<Vec<u8>>,
+    failure_stage: Option<&'static str>,
 }
 
 impl Worker {
@@ -94,7 +184,13 @@ impl Worker {
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()?;
-        Ok(Self { child, socket })
+        Ok(Self {
+            child,
+            socket,
+            response: None,
+            ready_response: None,
+            failure_stage: None,
+        })
     }
 
     fn send(&self, event: Value, bytes: &[u8]) -> Result<()> {
@@ -108,12 +204,56 @@ impl Worker {
         Ok(())
     }
 
-    fn result(&self) -> Option<Outcome> {
-        let mut buf = [0; 16];
-        match self.socket.recv(&mut buf) {
-            Ok(6) if &buf[..6] == b"ticket" => Some(Outcome::TssResponse),
-            Err(e) if e.kind() == io::ErrorKind::WouldBlock => None,
-            _ => Some(Outcome::Refused),
+    fn result(&mut self) -> Result<Option<Vec<u8>>> {
+        if let Some(response) = self.ready_response.take() {
+            return Ok(Some(response));
+        }
+        let mut buf = [0; MAX_DATAGRAM + 1];
+        loop {
+            let len = match self.socket.recv(&mut buf) {
+                Ok(0) => anyhow::bail!("signer closed before complete response"),
+                Ok(len) => len,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+                Err(e) => return Err(e.into()),
+            };
+            ensure!(len <= MAX_DATAGRAM, "oversized signer record");
+            let (kind, chunk) = buf[..len].split_first().context("empty signer record")?;
+            match (*kind, &mut self.response) {
+                (b'F', _) if chunk.is_empty() => anyhow::bail!("signer refused"),
+                (b'F', _) if chunk.len() == 1 => {
+                    let stage =
+                        signer_failure_stage(chunk[0]).context("unknown signer failure stage")?;
+                    self.failure_stage = Some(stage);
+                    anyhow::bail!("signer refused during {stage}");
+                }
+                (b'R', slot @ None) if chunk.len() >= 5 => {
+                    let total = u32::from_be_bytes(chunk[..4].try_into()?) as usize;
+                    let first = &chunk[4..];
+                    ensure!(
+                        0 < total
+                            && total <= MAX_RESPONSE
+                            && !first.is_empty()
+                            && first.len() <= total,
+                        "invalid signer response length"
+                    );
+                    *slot = Some((total, first.to_vec()));
+                }
+                (b'C', Some((total, received))) if !chunk.is_empty() => {
+                    ensure!(
+                        received.len() + chunk.len() <= *total,
+                        "signer response overflow"
+                    );
+                    received.extend_from_slice(chunk);
+                }
+                _ => anyhow::bail!("invalid signer response record"),
+            }
+            if self
+                .response
+                .as_ref()
+                .is_some_and(|(total, bytes)| bytes.len() == *total)
+            {
+                return Ok(self.response.take().map(|(_, bytes)| bytes));
+            }
         }
     }
 }
@@ -135,19 +275,32 @@ pub(super) enum Order {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Outcome {
     TssResponse,
+    TicketOffered,
     Refused,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Completion {
+    Transfer(Phase),
+    Apply(ApplyResponse),
+    ApplyUnconfirmed,
+    NoUpgrade(ExactVersion),
 }
 
 struct Transfer {
     parent: u16,
     descriptor: [u8; 30],
     accepted: bool,
+    first_range_logged: bool,
+    bytes_sent: u64,
+    next_report: u64,
     asset: Option<u16>,
     rose_requested: bool,
     rose_sent: bool,
     order: Option<Order>,
     deadline: Instant,
-    worker: Worker,
+    last_keepalive: Instant,
+    worker: Option<Worker>,
 }
 
 pub(super) struct RapBridge {
@@ -155,8 +308,18 @@ pub(super) struct RapBridge {
     observer: Observer,
     primary: Option<Bud>,
     model_queried: bool,
+    version_queried: bool,
     identified: bool,
     transfer: Option<Transfer>,
+    case: Option<CaseTransfer<'static>>,
+    challenge: Option<(Im4mOffer, Vec<u8>)>,
+    apply: CaseApply,
+    case_running: Option<ExactVersion>,
+    hold_started: bool,
+    hold_acknowledged: bool,
+    hold_failed: bool,
+    terminal: Option<Completion>,
+    abort_pending: bool,
 }
 
 impl RapBridge {
@@ -166,8 +329,18 @@ impl RapBridge {
             observer: Observer::default(),
             primary: None,
             model_queried: false,
+            version_queried: false,
             identified: false,
             transfer: None,
+            case: None,
+            challenge: None,
+            apply: CaseApply::default(),
+            case_running: None,
+            hold_started: false,
+            hold_acknowledged: false,
+            hold_failed: false,
+            terminal: None,
+            abort_pending: false,
         }
     }
 
@@ -179,30 +352,335 @@ impl RapBridge {
         Self::new(Arc::new(config))
     }
 
+    /// Begin the separate, bounded bud hold while the lid is open. The
+    /// verified A3064 package is read again so changing the file after the
+    /// command's preflight cannot substitute another image.
+    pub fn maybe_start_hold(&mut self, engine: &mut Engine, now: Instant) -> Vec<Effect> {
+        if !self.config.update_case
+            || self.config.attempted.load(Ordering::Acquire)
+            || self.hold_started
+            || self.hold_failed
+            || self.primary.is_none()
+        {
+            return Vec::new();
+        }
+        let state = engine.state();
+        if !matches!(state.firmware.model.as_deref(), Some("A3063" | "A3064"))
+            || !state.in_case()
+            || state.primary_bud.is_none()
+        {
+            return Vec::new();
+        }
+        let Some(archive) = self.config.buds_archive.as_deref() else {
+            return Vec::new();
+        };
+        let package = match firmware_fetch::a3064_9b47_archive(archive) {
+            Ok(package) => package,
+            Err(_) => {
+                self.hold_failed = true;
+                tracing::warn!(target: "calvados::rap", "verified A3064 archive unavailable; case transfer aborted");
+                return Vec::new();
+            }
+        };
+        match engine.start_case_relay_hold(package, now) {
+            Ok(effects) => {
+                self.hold_started = true;
+                tracing::info!(target: "calvados::rap", "A3064 link hold offered; waiting for the primary's acknowledgement");
+                effects
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    pub fn note_hold_status(&mut self, ready: bool) {
+        if self.hold_acknowledged && !ready {
+            self.hold_acknowledged = false;
+            if self.case.is_some() {
+                self.fail_active();
+                tracing::info!(target: "calvados::rap", "A3064 hold ended before the case transfer completed");
+            }
+            return;
+        }
+        if self.hold_started && !self.hold_acknowledged && ready {
+            self.hold_acknowledged = true;
+            tracing::info!(target: "calvados::rap", "A3064 hold accepted and capped; case may now be closed");
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn for_update_test(archive: PathBuf, worker: PathBuf, builder: PathBuf) -> Self {
+        let mut config = Config::with_mode(bluer::Address([1; 6]), &archive, None, true).unwrap();
+        config.worker = worker;
+        config.builder = builder;
+        let mut bridge = Self::new(Arc::new(config));
+        // The virtual primary starts with an accepted hold. Engine and Updater
+        // cover construction and limits of the actual A3064 hold separately.
+        bridge.hold_started = true;
+        bridge.hold_acknowledged = true;
+        bridge
+    }
+
     pub fn active(&self) -> bool {
-        self.transfer.is_some()
+        self.transfer.is_some() || self.abort_pending
+    }
+
+    pub fn take_terminal(&mut self) -> Option<Completion> {
+        self.terminal.take()
+    }
+
+    /// Withdraw this controller's uncompleted case offer on the live relay.
+    /// The caller sends these frames before withdrawing the separate bud hold.
+    pub fn abort(&mut self, mut next_outer_id: impl FnMut() -> Option<u16>) -> Vec<Vec<u8>> {
+        if self.apply.awaiting_response() {
+            // Once Apply was sent, a rescind cannot make its outcome known.
+            self.end();
+            return Vec::new();
+        }
+        let frame = self
+            .case
+            .as_mut()
+            .and_then(|case| next_outer_id().and_then(|id| case.rescind(id)))
+            .map(|message| uarp::frame(&message));
+        self.end();
+        frame.into_iter().collect()
     }
 
     pub fn end(&mut self) {
+        if self.config.update_case
+            && let Some(case) = self.case.as_ref()
+        {
+            let outcome = if self.apply.awaiting_response() {
+                tracing::warn!(target: "calvados::rap", "A3122 Apply response not observed; installed version remains unknown");
+                Completion::ApplyUnconfirmed
+            } else {
+                let phase = match case.phase() {
+                    Phase::Staged => Phase::Staged,
+                    Phase::Rejected(flags) => Phase::Rejected(flags),
+                    _ => Phase::Interrupted,
+                };
+                Completion::Transfer(phase)
+            };
+            self.terminal.get_or_insert(outcome);
+        }
         self.transfer = None;
+        self.case = None;
+        self.challenge = None;
+        self.apply = CaseApply::default();
+        self.case_running = None;
+        self.abort_pending = false;
         self.identified = false;
         self.model_queried = false;
+        self.version_queried = false;
         self.observer = Observer::default();
     }
 
-    pub fn receive(&mut self, packet: &Packet) {
+    fn fail_active(&mut self) {
+        if self.apply.awaiting_response() {
+            self.end();
+            return;
+        }
+        if self.config.update_case && self.case.is_some() {
+            // A live route can still receive a stock-parent rescind on the
+            // next loop tick. Keep it until the controller has sent that.
+            self.transfer = None;
+            self.challenge = None;
+            self.identified = false;
+            self.model_queried = false;
+            self.version_queried = false;
+            self.observer = Observer::default();
+            self.abort_pending = true;
+        } else {
+            self.end();
+        }
+    }
+
+    /// Handle one packet from this selected AACP connection. Returned frames
+    /// use the owner's outer UARP sequence and must be sent on the same link.
+    pub fn receive(
+        &mut self,
+        packet: &Packet,
+        mut next_outer_id: impl FnMut() -> Option<u16>,
+    ) -> Vec<Vec<u8>> {
         match packet {
             Packet::PrimaryBud(role) => {
                 // The active bit also toggles while the same bud holds the
                 // role. The engine tracks the bud identity across that toggle.
                 let primary = Some(role.bud);
                 if self.primary != primary {
+                    tracing::info!(target: "calvados::rap", previous = ?self.primary, current = ?primary, "selected primary identity changed");
                     self.end();
                     self.primary = primary;
+                    self.hold_acknowledged = false;
                 }
+                Vec::new()
             }
-            Packet::Uarp(bytes) => self.observe(Direction::Rx, bytes),
-            _ => {}
+            Packet::Uarp(bytes) => {
+                if self.abort_pending {
+                    return Vec::new();
+                }
+                let relayed_case = matches!(
+                    uarp::Received::parse(bytes),
+                    Some(uarp::Received::Relayed {
+                        downstream: uarp::CASE,
+                        ..
+                    })
+                );
+                if relayed_case && let Some(response) = self.apply.receive(bytes) {
+                    // A 0x0B needs no outgoing message ID. Do not lose its
+                    // result when the relay has already stopped allocating IDs.
+                    self.terminal = Some(Completion::Apply(response));
+                    self.end();
+                    return Vec::new();
+                }
+                let had_case = self.case.is_some();
+                let mut frames = Vec::new();
+                let mut terminal = None;
+                let mut apply_queued = false;
+                let mut abort_requested = false;
+                if relayed_case
+                    && let Some(case) = self.case.as_mut()
+                    && let Some(outer_id) = next_outer_id()
+                {
+                    match case.receive_checked(bytes, outer_id) {
+                        Ok(Some(reply)) => frames.push(uarp::frame(&reply)),
+                        Ok(None) => {}
+                        Err(range) => tracing::info!(
+                            target: "calvados::rap", ?range,
+                            "ROSE range deferred until a Rap ticket is staged"
+                        ),
+                    }
+                    // The case may offer MTIC before it pulls the stock
+                    // asset. Preserve ACK-before-read ordering on one link.
+                    if case.auxiliary_ready()
+                        && let Some(id) = next_outer_id()
+                        && let Some(request) = case.next_auxiliary_message(id)
+                    {
+                        frames.push(uarp::frame(&request));
+                    }
+                    if let Some(challenge) = case.take_im4m_body() {
+                        if self.config.update_case
+                            && let Some(path) = std::env::var_os("CALVADOS_RAP_CAPTURE")
+                            && let Err(error) =
+                                capture_im4m_challenge(Path::new(&path), &challenge.1)
+                        {
+                            tracing::warn!(
+                                target: "calvados::rap", kind = ?error.kind(),
+                                "private IM4M diagnostic capture unavailable"
+                            );
+                        }
+                        self.challenge = Some(challenge);
+                        if let Some(flow) = self.transfer.as_mut() {
+                            flow.last_keepalive = Instant::now();
+                        }
+                        tracing::info!(target: "calvados::rap", "complete IM4M challenge received");
+                    } else if case.pending_im4m().is_some()
+                        && self.challenge.is_none()
+                        && let Some(id) = next_outer_id()
+                    {
+                        match case.request_im4m_range(id) {
+                            Ok(Some(request)) => frames.push(uarp::frame(&request)),
+                            Ok(None) => {}
+                            Err(_) => abort_requested = true,
+                        }
+                    }
+                    if self.apply.awaiting_response() && !case.connected() {
+                        terminal = Some(Completion::ApplyUnconfirmed);
+                    } else {
+                        terminal = match case.phase() {
+                            Phase::Staged if !self.apply.started() => {
+                                // The preceding parent ProcessingAck is already
+                                // first in `frames`; Apply follows on this link.
+                                match next_outer_id()
+                                    .and_then(|id| case.apply_staged(&mut self.apply, id))
+                                {
+                                    Some(request) => {
+                                        frames.push(uarp::frame(&request));
+                                        if let Some(flow) = self.transfer.as_mut() {
+                                            flow.deadline = Instant::now() + APPLY_TIMEOUT;
+                                        }
+                                        apply_queued = true;
+                                        tracing::info!(target: "calvados::rap", "A3122 Apply Staged Assets queued after parent ProcessingAck");
+                                        None
+                                    }
+                                    None => Some(Completion::Transfer(Phase::Staged)),
+                                }
+                            }
+                            phase @ (Phase::Rejected(_) | Phase::Interrupted) => {
+                                Some(Completion::Transfer(phase))
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+                if abort_requested {
+                    frames.extend(self.abort(&mut next_outer_id));
+                    return frames;
+                }
+                if let Some(outcome) = terminal {
+                    // Replies precede terminal cleanup on this same link.
+                    self.terminal = Some(outcome);
+                    self.end();
+                    return frames;
+                }
+                if apply_queued || (relayed_case && self.apply.awaiting_response()) {
+                    // The signer observer is finished at parent Staged; only
+                    // the one Apply response or a route reset matters now.
+                    return frames;
+                }
+                self.observe(Direction::Rx, bytes);
+                if self.abort_pending {
+                    return Vec::new();
+                }
+                if relayed_case && let Some(flow) = self.transfer.as_mut() {
+                    // The case may spend time checking or pulling the ticket.
+                    // Its own traffic is progress even when the signer has
+                    // already exited and no further worker events are sent.
+                    if !self.apply.awaiting_response() {
+                        flow.deadline = Instant::now() + IDLE_TIMEOUT;
+                    }
+                }
+                if !self.config.update_case || !self.identified || !self.hold_acknowledged {
+                    return frames;
+                }
+                if !had_case && self.case.is_none() {
+                    let Some(running) = self.case_running else {
+                        return frames;
+                    };
+                    if running >= self.config.package.version() {
+                        self.terminal = Some(Completion::NoUpgrade(running));
+                        self.end();
+                        return frames;
+                    }
+                    if self.config.attempted.load(Ordering::Acquire) {
+                        return frames;
+                    }
+                    let Some(outer_id) = next_outer_id() else {
+                        return frames;
+                    };
+                    match CaseTransfer::offer_rap_owned(
+                        Arc::clone(&self.config.package),
+                        7,
+                        242,
+                        5,
+                        outer_id,
+                    ) {
+                        Ok((case, offer)) => {
+                            // A lost link cannot silently retry a full transfer
+                            // or Apply within this explicit daemon invocation.
+                            self.config.attempted.store(true, Ordering::Release);
+                            self.case = Some(case);
+                            frames.push(uarp::frame(&offer));
+                            tracing::info!(target: "calvados::rap", "stock A3122 9B47 offered to the identified case");
+                        }
+                        Err(_) => {
+                            tracing::warn!(target: "calvados::rap", "cannot offer verified case package");
+                            self.end();
+                        }
+                    }
+                }
+                frames
+            }
+            _ => Vec::new(),
         }
     }
 
@@ -212,15 +690,89 @@ impl RapBridge {
         }
     }
 
-    pub fn poll(&mut self) -> Option<Outcome> {
-        let flow = self.transfer.as_ref()?;
-        let result = if Instant::now() >= flow.deadline {
-            Outcome::Refused
-        } else {
-            flow.worker.result()?
+    pub fn poll(
+        &mut self,
+        mut next_outer_id: impl FnMut() -> Option<u16>,
+    ) -> (Option<Outcome>, Vec<Vec<u8>>) {
+        if self.apply.awaiting_response() {
+            if self
+                .transfer
+                .as_ref()
+                .is_some_and(|flow| Instant::now() >= flow.deadline)
+            {
+                self.end();
+            }
+            return (None, Vec::new());
+        }
+        if self.abort_pending {
+            return (Some(Outcome::Refused), self.abort(&mut next_outer_id));
+        }
+        let Some(flow) = self.transfer.as_mut() else {
+            return (None, Vec::new());
         };
-        self.end();
-        Some(result)
+        if Instant::now() >= flow.deadline {
+            return (Some(Outcome::Refused), self.abort(&mut next_outer_id));
+        }
+        let result = match flow.worker.as_mut() {
+            Some(worker) => worker.result(),
+            None => Ok(None),
+        };
+        let response = match result {
+            Ok(Some(response)) => response,
+            Ok(None) => {
+                let ticket_pending = self
+                    .case
+                    .as_ref()
+                    .and_then(CaseTransfer::rap_reply_phase)
+                    .is_some_and(|phase| matches!(phase, Phase::AwaitingEcho | Phase::Serving));
+                if self.config.update_case
+                    && (self.challenge.is_some() || ticket_pending)
+                    && flow.last_keepalive.elapsed() >= SIGN_KEEPALIVE
+                    && let Some(id) = next_outer_id()
+                    && let Some(message) = self.case.as_mut().and_then(|case| case.keepalive(id))
+                {
+                    flow.last_keepalive = Instant::now();
+                    return (None, vec![uarp::frame(&message)]);
+                }
+                return (None, Vec::new());
+            }
+            Err(error) => {
+                tracing::warn!(target: "calvados::rap", reason = %error, "A3122 signer stopped");
+                return (Some(Outcome::Refused), self.abort(&mut next_outer_id));
+            }
+        };
+        if !self.config.update_case {
+            self.end();
+            return (Some(Outcome::TssResponse), Vec::new());
+        }
+        let Some((offer, body)) = self.challenge.take() else {
+            return (Some(Outcome::Refused), self.abort(&mut next_outer_id));
+        };
+        let Some(outer_id) = next_outer_id() else {
+            return (Some(Outcome::Refused), self.abort(&mut next_outer_id));
+        };
+        let reply =
+            firmware_fetch::build_rap_reply(body.as_slice(), response.as_slice(), flow.parent)
+                .and_then(|bytes| {
+                    self.case
+                        .as_mut()
+                        .context("case session ended before Rap reply")?
+                        .begin_rap_reply(offer, bytes, outer_id)
+                        .map_err(|error| anyhow::anyhow!("Rap reply state: {error:?}"))
+                });
+        match reply {
+            Ok(packet) => {
+                // The worker is no longer needed once its bounded response
+                // has been turned into an offer owned by this case session.
+                if let Some(flow) = self.transfer.as_mut() {
+                    flow.worker = None;
+                    flow.deadline = Instant::now() + IDLE_TIMEOUT;
+                    flow.last_keepalive = Instant::now();
+                }
+                (Some(Outcome::TicketOffered), vec![uarp::frame(&packet)])
+            }
+            Err(_) => (Some(Outcome::Refused), self.abort(&mut next_outer_id)),
+        }
     }
 
     #[cfg(test)]
@@ -237,18 +789,30 @@ impl RapBridge {
             .as_ref()
             .is_some_and(|f| Instant::now() >= f.deadline)
         {
-            self.end();
+            self.fail_active();
             return;
         }
         let Ok(event) = self.observer.report(direction, bytes) else {
-            self.end();
+            self.fail_active();
             return;
         };
         let kind = event["event"].as_str().unwrap_or("");
         let route = event["endpoint"].as_u64();
-        if (kind == "sync" && matches!(route, None | Some(1)))
-            || (matches!(kind, "endpoint-added" | "endpoint-removed") && event["child"] == 1)
-        {
+        if matches!(kind, "endpoint-added" | "endpoint-removed") && event["child"] == 1 {
+            tracing::info!(target: "calvados::rap", kind, "A3122 relay endpoint transition");
+        }
+        if kind == "sync" && matches!(route, None | Some(1)) {
+            if route == Some(1) && direction == Direction::Rx {
+                tracing::info!(target: "calvados::rap", kind, length = bytes.len(), "A3122 discovery response");
+            }
+            // The case's response to the initial Sync can arrive after all
+            // discovery requests were sent. It does not end that discovery.
+            if route.is_none() || self.identified || self.transfer.is_some() {
+                self.end();
+            }
+            return;
+        }
+        if matches!(kind, "endpoint-added" | "endpoint-removed") && event["child"] == 1 {
             self.end();
             return;
         }
@@ -256,8 +820,35 @@ impl RapBridge {
             return;
         }
         let tx = direction == Direction::Tx;
-        if tx && kind == "info-request" && event["field"] == 2 {
-            self.model_queried = true;
+        if !tx && matches!(kind, "protocol-version" | "accessory-info") {
+            let field = event["field"].as_u64();
+            if kind != "accessory-info" || matches!(field, Some(2 | 5)) {
+                tracing::info!(target: "calvados::rap", kind, ?field, status = ?event["status"], length = bytes.len(), "A3122 discovery response");
+            }
+        }
+        if tx && kind == "info-request" {
+            if event["field"] == 5 {
+                self.version_queried = true;
+                tracing::info!(target: "calvados::rap", "A3122 running-version query sent");
+                return;
+            }
+            if event["field"] == 2 {
+                self.model_queried = true;
+                tracing::info!(target: "calvados::rap", "A3122 model query sent");
+                return;
+            }
+        }
+        if !tx
+            && self.config.update_case
+            && self.identified
+            && self.model_queried
+            && kind == "accessory-info"
+            && event["field"] == 2
+        {
+            // The version reply can trigger the stock offer before this
+            // earlier model query completes. Its late answer is diagnostic.
+            self.model_queried = false;
+            tracing::info!(target: "calvados::rap", status = ?event["status"], length = bytes.len(), "late A3122 model response observed after stock offer");
             return;
         }
         if !tx && kind == "accessory-info" && event["field"] == 2 && self.model_queried {
@@ -267,10 +858,42 @@ impl RapBridge {
             self.identified =
                 event["status"] == 0 && matches!(bytes.get(24..), Some(b"A3122" | b"A3122\0"));
             if !self.identified {
+                tracing::info!(target: "calvados::rap", status = ?event["status"], "A3122 model query did not identify this endpoint");
                 self.end();
             } else {
                 tracing::info!(target:"calvados::rap", "A3122 model confirmed on the selected case endpoint");
             }
+            return;
+        }
+        if !tx
+            && self.config.update_case
+            && self.hold_acknowledged
+            && self.version_queried
+            && kind == "accessory-info"
+            && event["field"] == 5
+            && event["status"] == 0
+            && let Some(words) = event["words"].as_array()
+            && let [major, minor, release, _build] = words.as_slice()
+            && let (Some(major), Some(minor), Some(release)) =
+                (major.as_u64(), minor.as_u64(), release.as_u64())
+            && let (Ok(major), Ok(minor), Ok(release)) = (
+                u32::try_from(major),
+                u32::try_from(minor),
+                u32::try_from(release),
+            )
+            && major > 0
+        {
+            // A3122 has answered the active-version query on this selected
+            // endpoint even when it does not implement the model-name tag.
+            let running = ExactVersion {
+                major,
+                minor,
+                release,
+            };
+            self.case_running = Some(running);
+            self.identified = true;
+            self.version_queried = false;
+            tracing::info!(target: "calvados::rap", %running, "A3122 case endpoint identified by its running version");
             return;
         }
         if !self.identified {
@@ -284,37 +907,68 @@ impl RapBridge {
             let mut descriptor = self.config.descriptor;
             descriptor[6..8].copy_from_slice(&parent.to_be_bytes());
             if !bytes.ends_with(&descriptor) {
-                self.end();
+                self.fail_active();
                 return;
             }
             if self.transfer.is_none() {
                 let Ok(worker) = Worker::new(&self.config, parent) else {
                     tracing::warn!(target:"calvados::rap", "cannot start case signing worker");
-                    self.end();
+                    self.fail_active();
                     return;
                 };
                 self.transfer = Some(Transfer {
                     parent,
                     descriptor,
                     accepted: false,
+                    first_range_logged: false,
+                    bytes_sent: 0,
+                    next_report: TRANSFER_LOG_STEP,
                     asset: None,
                     rose_requested: false,
                     rose_sent: false,
                     order: None,
                     deadline: Instant::now() + IDLE_TIMEOUT,
-                    worker,
+                    last_keepalive: Instant::now(),
+                    worker: Some(worker),
                 });
             }
         }
         if let Some(flow) = self.transfer.as_mut()
             && !flow.observe(event, bytes, tx, asset, &self.config.prefix)
         {
-            self.end();
+            self.fail_active();
         }
     }
 }
 
 impl Transfer {
+    fn send_worker(&mut self, event: Value, bytes: &[u8]) -> bool {
+        let Some(worker) = self.worker.as_mut() else {
+            return true;
+        };
+        if worker.send(event, bytes).is_ok() {
+            return true;
+        }
+        // A failure record can already be queued when the worker closes its
+        // socket. Read it once before this transfer drops the worker.
+        match worker.result() {
+            Ok(Some(response)) => {
+                // The worker may have finished signing and closed its receive
+                // side before this event was sent. Poll must still receive it.
+                worker.ready_response = Some(response);
+                true
+            }
+            _ => {
+                if let Some(stage) = worker.failure_stage {
+                    tracing::warn!(target: "calvados::rap", stage, "A3122 signer stopped");
+                } else {
+                    tracing::warn!(target: "calvados::rap", "A3122 signer IPC send failed");
+                }
+                false
+            }
+        }
+    }
+
     /// Return false whenever an event invalidates the association. Only the
     /// dynamic request's frames and its parent descriptor may cross the pipe.
     fn observe(
@@ -328,12 +982,13 @@ impl Transfer {
         let kind = event["event"].as_str().unwrap_or("");
         let parent = asset == Some(self.parent);
         let child = asset.is_some() && asset == self.asset;
-        if (kind == "rescind" && (asset == Some(u16::MAX) || (tx && parent) || (!tx && child)))
-            || (!tx
-                && parent
-                && kind == "processing"
-                && matches!(event["outcome"].as_u64(), Some(1..=4)))
+        if kind == "rescind" && (asset == Some(u16::MAX) || (tx && parent) || (!tx && child)) {
+            tracing::info!(target: "calvados::rap", tx, "A3122 transfer asset withdrawn");
+            return false;
+        }
+        if !tx && parent && kind == "processing" && matches!(event["outcome"].as_u64(), Some(1..=4))
         {
+            tracing::info!(target: "calvados::rap", outcome = ?event["outcome"], "A3122 parent processing failed");
             return false;
         }
         let send = match (tx, kind) {
@@ -342,11 +997,14 @@ impl Transfer {
                     return false;
                 }
                 self.deadline = Instant::now() + IDLE_TIMEOUT;
-                return self.worker.send(event, bytes).is_ok();
+                return self.send_worker(event, bytes);
             }
             (false, "offer-echo") if parent => {
                 if !bytes.ends_with(&self.descriptor) {
                     return false;
+                }
+                if !self.accepted {
+                    tracing::info!(target: "calvados::rap", "A3122 accepted the stock 9B47 offer");
                 }
                 self.accepted = true;
                 true
@@ -369,6 +1027,10 @@ impl Transfer {
             }
             (false, "offer") if child => return false,
             (false, "range-request") if parent => {
+                if !self.first_range_logged {
+                    self.first_range_logged = true;
+                    tracing::info!(target: "calvados::rap", offset = ?event["offset"], requested = ?event["requested"], "A3122 first stock range requested");
+                }
                 self.rose_requested =
                     event["offset"] == ROSE_START && event["requested"] == FIRST_READ;
                 if self.rose_requested {
@@ -378,6 +1040,15 @@ impl Transfer {
                 false
             }
             (true, "range-response") if parent => {
+                if event["status"] == 0 {
+                    self.bytes_sent = self
+                        .bytes_sent
+                        .saturating_add(event["actual"].as_u64().unwrap_or(0));
+                    if self.bytes_sent >= self.next_report {
+                        tracing::info!(target: "calvados::rap", bytes_sent = self.bytes_sent, "A3122 stock data sent, including retries");
+                        self.next_report = self.bytes_sent.saturating_add(TRANSFER_LOG_STEP);
+                    }
+                }
                 if self.rose_requested
                     && !self.rose_sent
                     && event["offset"] == ROSE_START
@@ -401,7 +1072,7 @@ impl Transfer {
         };
         if send {
             self.deadline = Instant::now() + IDLE_TIMEOUT;
-            return self.worker.send(event, bytes).is_ok();
+            return self.send_worker(event, bytes);
         }
         true
     }
@@ -410,3 +1081,112 @@ impl Transfer {
 #[cfg(test)]
 #[path = "rap_session_integration.rs"]
 mod integration;
+
+#[cfg(test)]
+mod diagnostic_tests {
+    use super::{Transfer, Worker, capture_im4m_challenge, signer_failure_stage};
+    use serde_json::json;
+    use std::fs;
+    use std::io;
+    use std::net::Shutdown;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::os::unix::net::UnixDatagram;
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Command, Stdio};
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn challenge_capture_is_private_and_never_overwrites() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path =
+            std::env::temp_dir().join(format!("calvados-im4m-{}-{unique}", std::process::id()));
+        let body = b"synthetic challenge";
+        capture_im4m_challenge(&path, body).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), body);
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            capture_im4m_challenge(&path, b"other").unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            capture_im4m_challenge(std::path::Path::new("relative"), body)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidInput
+        );
+        fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn signer_stage_codes_are_fixed() {
+        for code in b"CPBTV" {
+            assert!(signer_failure_stage(*code).is_some());
+        }
+        assert_eq!(signer_failure_stage(b'X'), None);
+    }
+
+    #[test]
+    fn queued_ticket_survives_an_ipc_send_failure() {
+        let (socket, peer) = UnixDatagram::pair().unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let ticket = b"synthetic ticket";
+        let record = [&b"R"[..], &(ticket.len() as u32).to_be_bytes(), ticket].concat();
+        peer.send(&record).unwrap();
+        socket.shutdown(Shutdown::Write).unwrap();
+
+        let child = Command::new("/usr/bin/python3")
+            .args(["-I", "-c", "import time; time.sleep(30)"])
+            .process_group(0)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let worker = Worker {
+            child,
+            socket,
+            response: None,
+            ready_response: None,
+            failure_stage: None,
+        };
+        let mut transfer = Transfer {
+            parent: 1,
+            descriptor: [0; 30],
+            accepted: true,
+            first_range_logged: false,
+            bytes_sent: 0,
+            next_report: 1,
+            asset: None,
+            rose_requested: false,
+            rose_sent: false,
+            order: None,
+            deadline: Instant::now(),
+            last_keepalive: Instant::now(),
+            worker: Some(worker),
+        };
+        assert!(
+            transfer
+                .worker
+                .as_ref()
+                .unwrap()
+                .send(json!({}), b"x")
+                .is_err()
+        );
+        assert!(transfer.send_worker(json!({}), b"x"));
+        assert_eq!(
+            transfer.worker.as_mut().unwrap().result().unwrap(),
+            Some(ticket.to_vec())
+        );
+        peer.send(b"FP").unwrap();
+        assert!(!transfer.send_worker(json!({}), b"x"));
+        assert_eq!(
+            transfer.worker.as_ref().unwrap().failure_stage,
+            Some("IM4M parameter parsing")
+        );
+    }
+}

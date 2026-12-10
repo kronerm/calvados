@@ -29,6 +29,7 @@ use protocol::pod_settings::PodSetting;
 use protocol::protocol::parse_datagram;
 use protocol::settings::{Setting, Settings};
 use protocol::superbinary::Package;
+use protocol::uarp::case_apply::ApplyOutcome;
 use protocol::update::Goal;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -104,15 +105,32 @@ async fn main() -> anyhow::Result<()> {
             let config = rap_session::Config::new(peer.parse()?, std::path::Path::new(archive))?;
             daemon(Some(Arc::new(config))).await
         }
+        [ref cmd, ref peer, ref archive, ref buds] if cmd == "daemon-case-9b47" => {
+            let config = rap_session::Config::new_case_update(
+                peer.parse()?,
+                std::path::Path::new(archive),
+                std::path::Path::new(buds),
+            )?;
+            daemon(Some(Arc::new(config))).await
+        }
         ref args => cli::run(args).await,
     }
 }
 
+fn rap_filter(update_case: bool, raw_trace: bool) -> &'static str {
+    if update_case && raw_trace {
+        "off,calvados::rap=info,protocol::aacp_raw=trace"
+    } else {
+        "off,calvados::rap=info"
+    }
+}
+
 async fn daemon(rap: Option<Arc<rap_session::Config>>) -> anyhow::Result<()> {
-    // Diagnostic mode handles device-bound identifiers. Even a global debug
-    // filter must not dump AACP payloads, network response bodies or peer IDs.
-    let filter = if rap.is_some() {
-        EnvFilter::new("off,calvados::rap=info")
+    // Raw AACP frames include device-bound identifiers. The case trace is
+    // explicit opt-in; its stdout must be captured in a private file.
+    let filter = if let Some(config) = rap.as_ref() {
+        let raw_trace = std::env::var("CALVADOS_RAP_RAW_TRACE").as_deref() == Ok("1");
+        EnvFilter::new(rap_filter(config.updates_case(), raw_trace))
     } else {
         EnvFilter::try_from_default_env().unwrap_or_else(|_| {
             format!(
@@ -169,7 +187,9 @@ async fn daemon(rap: Option<Arc<rap_session::Config>>) -> anyhow::Result<()> {
     let _dbus = dbus::serve(daemon.clone())
         .await
         .context("claiming dev.kroner.Calvados on the session bus (already running?)")?;
-    presence::spawn(daemon.clone());
+    if daemon.rap.is_none() {
+        presence::spawn(daemon.clone());
+    }
 
     tokio::select! {
         () = run(&daemon, engine, &mut received) => {}
@@ -249,9 +269,21 @@ impl<'a> Aacp<'a> {
     fn down(&mut self, daemon: &'a Daemon, engine: &mut Engine, reason: &anyhow::Error) {
         match self {
             Self::Attaching(_) => tracing::info!("attaching failed: {reason:#}"),
-            Self::Up(_) => {
+            Self::Up(session) => {
                 tracing::info!("AACP connection ended: {reason:#}");
+                if let Some(bridge) = session.rap.as_mut() {
+                    bridge.end();
+                }
                 engine.disconnected(Instant::now());
+                if daemon
+                    .rap
+                    .as_ref()
+                    .is_some_and(|config| config.updates_case())
+                {
+                    // This hold belongs to the lost link. A new session starts
+                    // with a fresh offer and a fresh case signing context.
+                    engine.cancel_update();
+                }
             }
         }
         *self = Self::attach(daemon, RECONNECT_DELAY);
@@ -267,7 +299,9 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
     let mut catalog = firmware::Catalog::new();
     loop {
         let model = engine.state().firmware.model.as_deref();
-        if let Some(model) = model {
+        if daemon.rap.is_none()
+            && let Some(model) = model
+        {
             catalog.check(model, &daemon.inputs, Instant::now());
         }
         daemon.publish(Status::of(
@@ -286,6 +320,9 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                     tracing::debug!(target: "calvados::rose", "session started");
                     let effects = engine.connected(pods, Instant::now());
                     if aacp.session().is_some_and(|s| s.rap.is_some()) {
+                        // Keep the discovery sequence that advanced the live
+                        // A3122 to ROSE. The active path identifies by tag 5;
+                        // the later model reply is informational there.
                         engine.set_case_model_query(true);
                         tracing::info!(target:"calvados::rap", "selected paired primary connected");
                     }
@@ -293,17 +330,52 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                 },
                 Ok(Arrived::Packets(packets)) => {
                     let now = Instant::now();
-                    packets
-                        .into_iter()
-                        .inspect(|packet| {
-                            tracing::debug!(?packet, "rx");
-                            observer.received(packet);
-                            if let Some(bridge) = aacp.session_mut().and_then(|s| s.rap.as_mut()) {
-                                bridge.receive(packet);
+                    let mut effects = Vec::new();
+                    for packet in packets {
+                        tracing::debug!(?packet, "rx");
+                        observer.received(&packet);
+                        if let Some(bridge) = aacp.session_mut().and_then(|s| s.rap.as_mut()) {
+                            effects.extend(
+                                bridge.receive(&packet, || engine.next_case_message_id(now))
+                                    .into_iter().map(Effect::Send)
+                            );
+                        }
+                        effects.extend(engine.handle(packet, now));
+                        if let Some(bridge) = aacp.session_mut().and_then(|s| s.rap.as_mut()) {
+                            effects.extend(bridge.maybe_start_hold(&mut engine, now));
+                            bridge.note_hold_status(engine.case_relay_hold_ready());
+                            if let Some(outcome) = bridge.take_terminal() {
+                                match outcome {
+                                    rap_session::Completion::Apply(reply) if reply.outcome() == ApplyOutcome::Applied => tracing::info!(
+                                        target: "calvados::rap", status = reply.status, flags = reply.flags,
+                                        "A3122 reports staged assets applied; verify the active version after restart"
+                                    ),
+                                    rap_session::Completion::Apply(reply) if reply.outcome() == ApplyOutcome::NeedsRestart => tracing::info!(
+                                        target: "calvados::rap", status = reply.status, flags = reply.flags,
+                                        "A3122 needs a restart to apply staged assets; verify the active version afterward"
+                                    ),
+                                    rap_session::Completion::Apply(reply) => tracing::warn!(
+                                        target: "calvados::rap", status = reply.status, flags = reply.flags,
+                                        "A3122 did not confirm staged assets applied; inspect status and flags"
+                                    ),
+                                    rap_session::Completion::ApplyUnconfirmed => tracing::warn!(
+                                        target: "calvados::rap", "A3122 Apply outcome unknown; verify running version before retry"
+                                    ),
+                                    rap_session::Completion::NoUpgrade(running) => tracing::info!(
+                                        target: "calvados::rap", %running,
+                                        "A3122 running version is already 9B47 or newer; no firmware offered"
+                                    ),
+                                    rap_session::Completion::Transfer(phase) => tracing::info!(
+                                        target: "calvados::rap", ?phase, "A3122 transfer ended without confirmed Apply response"
+                                    ),
+                                }
+                                // Release the separate bud hold only after the
+                                // terminal frame has entered the send queue.
+                                effects.extend(engine.cancel_update());
                             }
-                        })
-                        .flat_map(|packet| engine.handle(packet, now))
-                        .collect()
+                        }
+                    }
+                    effects
                 }
                 Err(e) => {
                     aacp.down(daemon, &mut engine, &e);
@@ -311,19 +383,30 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                 }
             },
             () = tokio::time::sleep(Duration::from_millis(250)), if signing => {
-                if let Some(result) = aacp.session_mut().and_then(|s| s.rap.as_mut()).and_then(|b| b.poll()) {
-                    match result {
+                if let Some(bridge) = aacp.session_mut().and_then(|s| s.rap.as_mut()) {
+                    let (result, frames) = bridge.poll(|| engine.next_case_message_id(Instant::now()));
+                    if let Some(result) = result { match result {
                         rap_session::Outcome::TssResponse => tracing::info!(
                             target:"calvados::rap",
                             "Apple TSS returned a Rap,Ticket field; accessory acceptance remains unverified"
                         ),
+                        rap_session::Outcome::TicketOffered => tracing::info!(
+                            target:"calvados::rap",
+                            "Rap reply offered to A3122; waiting for case acknowledgement and data requests"
+                        ),
                         rap_session::Outcome::Refused => tracing::info!(
                             target:"calvados::rap",
-                            "Apple Rap exchange ended without a usable response"
+                            "A3122 session ended before a Rap ticket was staged"
                         ),
+                    }}
+                    let mut effects: Vec<_> = frames.into_iter().map(Effect::Send).collect();
+                    if matches!(result, Some(rap_session::Outcome::Refused)) {
+                        effects.extend(engine.cancel_update());
                     }
+                    effects
+                } else {
+                    Vec::new()
                 }
-                Vec::new()
             },
             () = sleep_until(wake) => engine.tick(Instant::now()),
             Some(input) = inputs.recv() => match input {
@@ -346,6 +429,10 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                     known.unwrap_or_default()
                 }
                 Input::StartUpdate(goal, reply) => {
+                    if daemon.rap.is_some() {
+                        let _ = reply.send(Err("the selected A3122 session owns this Bluetooth link".into()));
+                        continue;
+                    }
                     let release = engine
                         .state()
                         .firmware
@@ -370,10 +457,16 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                     effects
                 }
                 Input::CancelUpdate => {
+                    let mut effects = Vec::new();
                     if let Some(bridge) = aacp.session_mut().and_then(|s| s.rap.as_mut()) {
-                        bridge.end();
+                        effects.extend(
+                            bridge.abort(|| engine.next_case_message_id(Instant::now()))
+                                .into_iter().map(Effect::Send)
+                        );
+                        bridge.take_terminal();
                     }
-                    engine.cancel_update()
+                    effects.extend(engine.cancel_update());
+                    effects
                 }
                 Input::Pod(setting, raw) => engine.set_pod(setting, raw),
                 Input::Rename(name) => engine.rename(&name),
@@ -391,6 +484,21 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
             if let Err(e) = perform(daemon, aacp.session_mut(), effect, &mut observer).await {
                 aacp.down(daemon, &mut engine, &e);
                 break;
+            }
+        }
+        // A send-side failure (for example a signer that could not start)
+        // can retire the case bridge after the packet branch has returned.
+        if aacp
+            .session_mut()
+            .and_then(|session| session.rap.as_mut())
+            .and_then(rap_session::RapBridge::take_terminal)
+            .is_some()
+        {
+            for effect in engine.cancel_update() {
+                if let Err(e) = perform(daemon, aacp.session_mut(), effect, &mut observer).await {
+                    aacp.down(daemon, &mut engine, &e);
+                    break;
+                }
             }
         }
         if let Some(session) = aacp.session_mut().filter(|session| session.unsettled)
@@ -433,6 +541,13 @@ async fn perform(
         Effect::Send(bytes) => {
             if let Some(session) = session {
                 session.stream.send(&bytes).await?;
+                if daemon
+                    .rap
+                    .as_ref()
+                    .is_some_and(|config| config.updates_case())
+                {
+                    protocol::protocol::trace_tx(&bytes);
+                }
                 observer.sent(&bytes);
                 if let Some(bridge) = &mut session.rap {
                     bridge.sent(&bytes);
@@ -454,6 +569,7 @@ async fn perform(
                 .for_each(|pods| daemon.audio.set(pods, Profile::Off));
         }
         Effect::Reconnect => anyhow::bail!("the pods never answered the handshake"),
+        Effect::ConnectPods(_) if daemon.rap.is_some() => {}
         Effect::ConnectPods(pods) => match daemon.adapter.device(bluer::Address(pods.to_array())) {
             Ok(device) => bluez::connect(device),
             Err(e) => tracing::warn!(%pods, "connecting the pods: {e}"),
@@ -555,5 +671,20 @@ async fn playback_change(playback: &mut Option<watch::Receiver<bool>>) -> Option
             Some(*rx.borrow_and_update())
         }
         None => std::future::pending().await,
+    }
+}
+
+#[cfg(test)]
+mod raw_trace_tests {
+    use super::rap_filter;
+
+    #[test]
+    fn raw_aacp_trace_requires_case_mode_and_explicit_opt_in() {
+        assert_eq!(
+            rap_filter(true, true),
+            "off,calvados::rap=info,protocol::aacp_raw=trace"
+        );
+        assert_eq!(rap_filter(true, false), "off,calvados::rap=info");
+        assert_eq!(rap_filter(false, true), "off,calvados::rap=info");
     }
 }

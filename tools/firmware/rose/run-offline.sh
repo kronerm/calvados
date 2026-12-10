@@ -28,6 +28,9 @@ for model in A3122 A3064; do
     python3 -B "$here/check_native.py" "$scratch/builder" "$scratch/$model"
 done
 cargo test --locked --offline --workspace
+A3122_9B47_ZIP=$case_zip cargo test --locked --offline -p protocol --lib \
+    uarp::case_transfer::tests::stock_9b47_serves_all_original_rose_but_requires_ticket_to_stage \
+    -- --ignored --exact
 A3122_9B47_ZIP=$case_zip cargo test --locked --offline -p protocol --test a3122_case \
     replay_real_case_archive -- --ignored --nocapture
 cargo run --quiet --locked --offline -p linux -- firmware replay-rose \

@@ -1,7 +1,7 @@
 //! Read an Apple TSS response already available to the controller.
 
 mod reply;
-pub use reply::{RapReplay, replay_rap_reply};
+pub use reply::{RapReplay, build_rap_reply, replay_rap_reply};
 
 use std::io::{Cursor, Read};
 
@@ -86,7 +86,11 @@ fn ticket_from_events(
     let events = source.take_while(|item| {
         if depth == 1 {
             if expecting_key && let Ok(Event::String(key)) = item {
-                invalid = key.starts_with('@') || (key == "Rap,Ticket" && saw_ticket);
+                // TSS includes unrelated `@Server...` metadata in genuine
+                // success replies. Reject only a key that shadows the ticket
+                // marker (including repeated `@`) or a duplicate ticket.
+                invalid |= (key.starts_with('@') && key.trim_start_matches('@') == "Rap,Ticket")
+                    || (key == "Rap,Ticket" && saw_ticket);
                 saw_ticket |= key == "Rap,Ticket";
             }
             expecting_key = !expecting_key;
@@ -175,6 +179,35 @@ mod tests {
                     read_rap_ticket(envelope(prefix, &bytes).as_slice()).unwrap(),
                     [0, 0xff, 1]
                 );
+            }
+        }
+    }
+
+    #[test]
+    fn accepts_server_metadata_but_rejects_ticket_shadow_keys() {
+        for binary in [false, true] {
+            let ticket = Value::Data(vec![0, 0xff, 1]);
+            let legitimate = encoded(
+                &[
+                    ("@ServerVersion", Value::String("test".into())),
+                    ("@ServerConfig", Value::Data(vec![1, 2, 3])),
+                    ("Rap,Ticket", ticket.clone()),
+                ],
+                binary,
+            );
+            let reply = envelope(b"STATUS=0&MESSAGE=SUCCESS&REQUEST_STRING=", &legitimate);
+            assert_eq!(read_rap_ticket(reply.as_slice()).unwrap(), [0, 0xff, 1]);
+
+            for shadow in ["@Rap,Ticket", "@@Rap,Ticket"] {
+                let mixed = encoded(
+                    &[
+                        ("@ServerVersion", Value::String("test".into())),
+                        (shadow, Value::Boolean(true)),
+                        ("Rap,Ticket", ticket.clone()),
+                    ],
+                    binary,
+                );
+                assert!(read_rap_ticket(mixed.as_slice()).is_err());
             }
         }
     }

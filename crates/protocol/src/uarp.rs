@@ -1,10 +1,10 @@
 //! UARP, Apple's firmware update protocol (docs/uarp.md), as a controller,
 //! carried inside AACP (opcode 0x4F, as Apple hosts do): the messages
 //! calvados sends and understands, their frames, and the running-version
-//! query. The update itself is [`crate::update`]. There is no apply request
-//! (0x0A) here, by design: the case applies a staged image once the lid
-//! closes.
+//! query. The update itself is [`crate::update`]. The explicit case apply
+//! request is only exposed through [`case_apply`] after a complete transfer.
 
+pub mod case_apply;
 pub mod case_relay;
 pub mod case_transfer;
 
@@ -37,7 +37,7 @@ const DATA_RESPONSE_FIELDS: usize = 12;
 /// The most data one response carries.
 pub(crate) const MAX_DATA: u16 = (MAX_MESSAGE - HEADER_LEN - DATA_RESPONSE_FIELDS) as u16;
 
-/// The types sent. Apply (0x0A) is deliberately missing.
+/// The types sent.
 #[derive(Debug, Clone, Copy)]
 #[repr(u16)]
 enum Sent {
@@ -47,6 +47,8 @@ enum Sent {
     AssetAvailable = 0x05,
     DataRequest = 0x06,
     DataResponse = 0x07,
+    Processing = 0x09,
+    ApplyStaged = 0x0A,
     Rescind = 0x0C,
     AssetAvailableAck = 0x0D,
     ProcessingAck = 0x0F,
@@ -104,6 +106,8 @@ pub enum Message<'a> {
         asset: u16,
         flags: u16,
     },
+    /// Ask an already staged accessory to apply its assets.
+    ApplyStaged,
     DownstreamAddedAck {
         id: u16,
     },
@@ -164,6 +168,7 @@ impl Message<'_> {
             Self::ProcessingAck { asset, flags } => {
                 (Sent::ProcessingAck, [be16(asset), be16(flags)].concat())
             }
+            Self::ApplyStaged => (Sent::ApplyStaged, Vec::new()),
             Self::DownstreamAddedAck { id } => {
                 (Sent::DownstreamAddedAck, [be16(0), be16(id)].concat())
             }

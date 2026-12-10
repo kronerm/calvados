@@ -5,16 +5,45 @@
 mod body;
 pub use body::BodyReadError;
 
-use super::case_relay::CaseRelay;
-use super::{CASE, HEADER_LEN, Message, Processing, Received, ReceivedType, Sent};
+use super::case_apply::CaseApply;
+use super::case_relay::{CaseRelay, DeferredRange};
+use super::{
+    CASE, DATA_RESPONSE_FIELDS, HEADER_LEN, MAX_MESSAGE, Message, Processing, Received,
+    ReceivedType, Sent,
+};
 use crate::superbinary::{Package, PackageError};
+use sha2::{Digest as _, Sha256};
+use std::{ops::Range, sync::Arc};
+
+const MAX_IM4M_REPLY: usize = 1 << 20;
+const MAX_AUXILIARY_SIZE: u32 = 16 * 1024;
 
 #[derive(Debug)]
 pub enum CannotOffer {
     InvalidPackage(PackageError),
     TicketRequired([u8; 4]),
+    NotRapCaseAsset,
     InvalidMessageBudget,
 }
+
+impl std::fmt::Display for CannotOffer {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPackage(error) => write!(out, "invalid case package: {error}"),
+            Self::TicketRequired(tag) => write!(
+                out,
+                "case payload {} requires a ticket",
+                String::from_utf8_lossy(tag)
+            ),
+            Self::NotRapCaseAsset => {
+                out.write_str("expected one ROSE payload requiring Rap signing")
+            }
+            Self::InvalidMessageBudget => out.write_str("insufficient case message budget"),
+        }
+    }
+}
+
+impl std::error::Error for CannotOffer {}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Phase {
@@ -61,6 +90,179 @@ impl Im4mOffer {
     pub fn length(&self) -> u32 {
         u32::from_be_bytes([self.0[24], self.0[25], self.0[26], self.0[27]])
     }
+}
+
+/// A bounded case-originated index or crash report. The crash body is opaque;
+/// both are discarded after a complete, correlated read.
+#[derive(Clone, Copy)]
+struct AuxiliaryOffer {
+    descriptor: [u8; 30],
+    asset: u16,
+    size: u32,
+    metrics: bool,
+}
+
+impl AuxiliaryOffer {
+    fn name(self) -> &'static str {
+        if self.metrics { "MTIC" } else { "CRSH" }
+    }
+}
+
+fn auxiliary_offer(fields: &[u8]) -> Option<AuxiliaryOffer> {
+    let descriptor: [u8; 30] = fields.try_into().ok()?;
+    let flags = u16::from_be_bytes([descriptor[4], descriptor[5]]);
+    let asset = u16::from_be_bytes([descriptor[6], descriptor[7]]);
+    let size = u32::from_be_bytes(descriptor[24..28].try_into().ok()?);
+    let payloads = u16::from_be_bytes([descriptor[28], descriptor[29]]);
+    let metrics = match &descriptor[..4] {
+        b"MTIC"
+            if flags == 0x000a && payloads != 0 && (84..=MAX_AUXILIARY_SIZE).contains(&size) =>
+        {
+            true
+        }
+        b"CRSH" if flags == 0x008a && payloads == 1 && size <= MAX_AUXILIARY_SIZE => false,
+        _ => return None,
+    };
+    (asset != 0 && size != 0).then_some(AuxiliaryOffer {
+        descriptor,
+        asset,
+        size,
+        metrics,
+    })
+}
+
+struct AuxiliaryRead {
+    offer: AuxiliaryOffer,
+    data: Vec<u8>,
+    outstanding: Option<u16>,
+    phase: AuxiliaryPhase,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AuxiliaryPhase {
+    Reading,
+    StagePending,
+    AwaitingAck,
+}
+
+impl AuxiliaryRead {
+    fn new(offer: AuxiliaryOffer) -> Self {
+        Self {
+            offer,
+            data: Vec::new(),
+            outstanding: None,
+            phase: AuxiliaryPhase::Reading,
+        }
+    }
+
+    fn ready(&self) -> bool {
+        self.phase == AuxiliaryPhase::StagePending
+            || (self.phase == AuxiliaryPhase::Reading && self.outstanding.is_none())
+    }
+
+    /// Validate one correlated response and discard its opaque bytes.
+    fn receive(&mut self, fields: &[u8]) -> Result<(), ()> {
+        if self.phase != AuxiliaryPhase::Reading {
+            return Ok(());
+        }
+        let Some(requested) = self.outstanding else {
+            return Err(());
+        };
+        let Some((head, bytes)) = fields.split_first_chunk::<DATA_RESPONSE_FIELDS>() else {
+            return Err(());
+        };
+        let status = u16::from_be_bytes([head[0], head[1]]);
+        let asset = u16::from_be_bytes([head[2], head[3]]);
+        let offset = u32::from_be_bytes([head[4], head[5], head[6], head[7]]);
+        let echoed = u16::from_be_bytes([head[8], head[9]]);
+        let actual = u16::from_be_bytes([head[10], head[11]]);
+        // A retransmitted old response cannot advance the current range.
+        let current = self.data.len() as u32;
+        if offset < current {
+            return Ok(());
+        }
+        if status != 0
+            || asset != self.offer.asset
+            || offset != current
+            || echoed != requested
+            || actual == 0
+            || actual > requested
+            || usize::from(actual) != bytes.len()
+            || u32::from(actual) > self.offer.size - current
+        {
+            return Err(());
+        }
+        self.outstanding = None;
+        self.data.extend_from_slice(bytes);
+        if self.data.len() == self.offer.size as usize {
+            if self.offer.metrics && !valid_mtic_envelope(&self.data, self.offer) {
+                return Err(());
+            }
+            self.data.clear();
+            self.phase = AuxiliaryPhase::StagePending;
+        }
+        Ok(())
+    }
+}
+
+fn valid_mtic_envelope(data: &[u8], offer: AuxiliaryOffer) -> bool {
+    let Some(header) = data.get(..44) else {
+        return false;
+    };
+    let Some(format) = word(header, 0) else {
+        return false;
+    };
+    let Some(header_len) = word(header, 4) else {
+        return false;
+    };
+    let Some(total) = word(header, 8) else {
+        return false;
+    };
+    let Some(metadata_at) = word(header, 28) else {
+        return false;
+    };
+    let Some(metadata_len) = word(header, 32) else {
+        return false;
+    };
+    let Some(directory_at) = word(header, 36) else {
+        return false;
+    };
+    let Some(directory_len) = word(header, 40) else {
+        return false;
+    };
+    let within = |at: u32, length: u32| {
+        (at as usize)
+            .checked_add(length as usize)
+            .is_some_and(|end| end <= data.len())
+    };
+    if !(1..=4).contains(&format)
+        || header_len != 44
+        || total != offer.size
+        || data.len() != offer.size as usize
+        || metadata_len != 0 && !within(metadata_at, metadata_len)
+        || directory_at < 44
+        || directory_len
+            != 40
+                * u32::from(u16::from_be_bytes([
+                    offer.descriptor[28],
+                    offer.descriptor[29],
+                ]))
+        || !within(directory_at, directory_len)
+    {
+        return false;
+    }
+    let (entries, remainder) =
+        data[directory_at as usize..(directory_at + directory_len) as usize].as_chunks::<40>();
+    remainder.is_empty()
+        && entries.iter().all(|entry| {
+            word(entry, 0) == Some(40)
+                && word(entry, 24)
+                    .zip(word(entry, 28))
+                    .is_some_and(|(at, len)| len == 0 || within(at, len))
+                && word(entry, 32)
+                    .zip(word(entry, 36))
+                    .is_some_and(|(at, len)| within(at, len))
+        })
 }
 
 /// Receives IM4M offers on one negotiated case endpoint, including when the
@@ -147,6 +349,71 @@ pub struct CaseTransfer<'a> {
     served_data: bool,
     connected: bool,
     im4m: Im4mReceiver,
+    auxiliary: Option<AuxiliaryRead>,
+    challenge_read: Option<ChallengeRead>,
+    rap_reply: Option<RapReply>,
+}
+
+struct ChallengeRead {
+    offer: Im4mOffer,
+    length: usize,
+    digest: [u8; 32],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RapReplyError {
+    NoCurrentChallenge,
+    AlreadyStarted,
+    InvalidAsset,
+    MismatchedChallenge,
+    InvalidMessageBudget,
+}
+
+impl std::fmt::Display for RapReplyError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NoCurrentChallenge => {
+                out.write_str("no matching IM4M challenge on this case session")
+            }
+            Self::AlreadyStarted => {
+                out.write_str("Rap response already offered on this case session")
+            }
+            Self::InvalidAsset => out.write_str("invalid IM4M response SuperBinary"),
+            Self::MismatchedChallenge => {
+                out.write_str("IM4M response does not match the case challenge")
+            }
+            Self::InvalidMessageBudget => out.write_str("insufficient case message budget"),
+        }
+    }
+}
+
+impl std::error::Error for RapReplyError {}
+
+struct RapReply {
+    challenge: Im4mOffer,
+    descriptor: [u8; 30],
+    asset: u16,
+    bytes: Vec<u8>,
+    served: Vec<u8>,
+    served_count: usize,
+    phase: Phase,
+}
+
+impl RapReply {
+    fn mark_served(&mut self, offset: usize, count: usize) {
+        for at in offset..offset + count {
+            let slot = &mut self.served[at / 8];
+            let bit = 1 << (at % 8);
+            if *slot & bit == 0 {
+                *slot |= bit;
+                self.served_count += 1;
+            }
+        }
+    }
+
+    fn complete(&self) -> bool {
+        self.served_count == self.bytes.len()
+    }
 }
 
 impl<'a> CaseTransfer<'a> {
@@ -166,12 +433,52 @@ impl<'a> CaseTransfer<'a> {
         {
             return Err(CannotOffer::TicketRequired(*tag));
         }
-        let offer = package.offer(asset).encode(inner_id);
+        let relay =
+            CaseRelay::new(package, asset, inner_mtu).ok_or(CannotOffer::InvalidMessageBudget)?;
+        Self::start(relay, inner_mtu, inner_id, outer_id)
+    }
+
+    /// Opt in to the stock A3122 ROSE/Rap flow. The caller must authenticate
+    /// the Apple archive before parsing it, select the identified case
+    /// endpoint, and drive this session with `receive_checked`. This transfer
+    /// owns its Package across asynchronous I/O.
+    pub fn offer_rap_owned(
+        package: Arc<Package>,
+        asset: u16,
+        inner_mtu: u16,
+        inner_id: u16,
+        outer_id: u16,
+    ) -> Result<(CaseTransfer<'static>, Vec<u8>), CannotOffer> {
+        if package
+            .case_ticket_requirements()
+            .map_err(CannotOffer::InvalidPackage)?
+            != vec![(*b"ROSE", "Rap")]
+        {
+            return Err(CannotOffer::NotRapCaseAsset);
+        }
+        let rose = rose_data_range(&package).ok_or(CannotOffer::NotRapCaseAsset)?;
+        let rose_len = rose.end - rose.start;
+        let mut relay =
+            CaseRelay::owned(package, asset, inner_mtu).ok_or(CannotOffer::InvalidMessageBudget)?;
+        // The case may construct its dynamic IM4M only after receiving the
+        // whole stock ROSE payload. Keep parent staging locked until that
+        // ticket has been served and acknowledged on this session.
+        if !relay.gate_rose(rose, rose_len) {
+            return Err(CannotOffer::NotRapCaseAsset);
+        }
+        CaseTransfer::start(relay, inner_mtu, inner_id, outer_id)
+    }
+
+    fn start(
+        relay: CaseRelay<'a>,
+        inner_mtu: u16,
+        inner_id: u16,
+        outer_id: u16,
+    ) -> Result<(Self, Vec<u8>), CannotOffer> {
+        let offer = relay.package().offer(relay.asset).encode(inner_id);
         if offer.len() > usize::from(inner_mtu) {
             return Err(CannotOffer::InvalidMessageBudget);
         }
-        let relay =
-            CaseRelay::new(package, asset, inner_mtu).ok_or(CannotOffer::InvalidMessageBudget)?;
         let packet = wrap(&offer, outer_id);
         Ok((
             Self {
@@ -183,6 +490,9 @@ impl<'a> CaseTransfer<'a> {
                 served_data: false,
                 connected: true,
                 im4m: Im4mReceiver::default(),
+                auxiliary: None,
+                challenge_read: None,
+                rap_reply: None,
             },
             packet,
         ))
@@ -192,15 +502,58 @@ impl<'a> CaseTransfer<'a> {
         self.phase
     }
 
+    pub fn connected(&self) -> bool {
+        self.connected
+    }
+
+    /// Apply only after the parent and its device-bound Rap reply have both
+    /// staged on this relay. The preceding ProcessingAck is returned by
+    /// `receive_checked`; callers must queue it before this request.
+    pub fn apply_staged(&mut self, apply: &mut CaseApply, outer_id: u16) -> Option<Vec<u8>> {
+        if !self.connected
+            || self.phase != Phase::Staged
+            || self.rap_reply_phase() != Some(Phase::Staged)
+        {
+            return None;
+        }
+        let next_id = self.inner_id.wrapping_add(1).max(1);
+        let request = apply.request(next_id, outer_id)?;
+        self.inner_id = next_id;
+        Some(request)
+    }
+
     /// The incoming descriptor acknowledged on this session, until the case
     /// withdraws it or the connection ends.
     pub fn pending_im4m(&self) -> Option<Im4mOffer> {
         self.im4m.pending()
     }
 
+    /// State of the host's dynamic IM4M response, if one was offered.
+    pub fn rap_reply_phase(&self) -> Option<Phase> {
+        self.rap_reply.as_ref().map(|reply| reply.phase)
+    }
+
+    /// True only after this session's Rap ticket was staged. The case may
+    /// already have received the original ROSE bytes at this point.
+    pub fn rose_unlocked(&self) -> bool {
+        self.connected && self.relay.rose_unlocked()
+    }
+
     /// Opt in to reading the accepted case-originated offer. Requests share
     /// the controller's existing inner sequence with outbound firmware replies.
     pub fn request_im4m_range(&mut self, outer_id: u16) -> Result<Option<Vec<u8>>, BodyReadError> {
+        if !self.connected {
+            return Ok(None);
+        }
+        // A case-owned ID can be reused after its earlier offer finishes;
+        // never issue two reads with the same ID at once.
+        if self.auxiliary.as_ref().is_some_and(|auxiliary| {
+            self.im4m
+                .pending()
+                .is_some_and(|offer| offer.asset() == auxiliary.offer.asset)
+        }) {
+            return Ok(None);
+        }
         let id = self.inner_id.wrapping_add(1).max(1);
         let packet = self.im4m.request_body_range(self.inner_mtu, id, outer_id)?;
         if packet.is_some() {
@@ -209,8 +562,176 @@ impl<'a> CaseTransfer<'a> {
         Ok(packet)
     }
 
+    /// Pull an acknowledged MTIC or CRSH asset a range at a time, then acknowledge
+    /// successful receipt only after validating its SuperBinary envelope.
+    /// The caller sends the offer acknowledgement before the first request.
+    pub fn auxiliary_ready(&self) -> bool {
+        self.connected && self.auxiliary.as_ref().is_some_and(AuxiliaryRead::ready)
+    }
+
+    pub fn next_auxiliary_message(&mut self, outer_id: u16) -> Option<Vec<u8>> {
+        if !self.auxiliary_ready() {
+            return None;
+        }
+        let auxiliary = self.auxiliary.as_mut()?;
+        let inner_id = self.inner_id.wrapping_add(1).max(1);
+        if auxiliary.phase == AuxiliaryPhase::StagePending {
+            let fields = [
+                &auxiliary.offer.asset.to_be_bytes()[..],
+                &1u16.to_be_bytes(),
+            ]
+            .concat();
+            auxiliary.phase = AuxiliaryPhase::AwaitingAck;
+            self.inner_id = inner_id;
+            tracing::info!(target: "calvados::rap", tag = auxiliary.offer.name(), "A3122 auxiliary body received; receipt confirmation sent");
+            return Some(wrap(
+                &super::message(Sent::Processing, inner_id, &fields),
+                outer_id,
+            ));
+        }
+        let budget = usize::from(self.inner_mtu).min(MAX_MESSAGE - HEADER_LEN - 2);
+        let capacity = budget.saturating_sub(HEADER_LEN + DATA_RESPONSE_FIELDS);
+        let offset = auxiliary.data.len() as u32;
+        let remaining = (auxiliary.offer.size - offset) as usize;
+        let length = u16::try_from(capacity.min(remaining)).ok()?;
+        if length == 0 {
+            return None;
+        }
+        let fields = [
+            &auxiliary.offer.asset.to_be_bytes()[..],
+            &offset.to_be_bytes(),
+            &length.to_be_bytes(),
+        ]
+        .concat();
+        let request = wrap(
+            &super::message(Sent::DataRequest, inner_id, &fields),
+            outer_id,
+        );
+        if offset == 0 {
+            tracing::info!(target: "calvados::rap", tag = auxiliary.offer.name(), size = auxiliary.offer.size, "A3122 auxiliary read begun");
+        }
+        auxiliary.outstanding = Some(length);
+        self.inner_id = inner_id;
+        Some(request)
+    }
+
     pub fn take_im4m_body(&mut self) -> Option<(Im4mOffer, Vec<u8>)> {
-        self.im4m.take_body()
+        if !self.connected {
+            return None;
+        }
+        let body = self.im4m.take_body()?;
+        self.challenge_read = challenge_digest(&body.1).map(|digest| ChallengeRead {
+            offer: body.0,
+            length: body.1.len(),
+            digest,
+        });
+        Some(body)
+    }
+
+    /// Ask for the case's running version while Apple signs its IM4M
+    /// challenge or while the case processes the ticket. This read-only
+    /// request keeps the relayed UARP session active; the caller owns its
+    /// timing and the outer message ID.
+    pub fn keepalive(&mut self, outer_id: u16) -> Option<Vec<u8>> {
+        if !self.connected
+            || self.challenge_read.is_none()
+            || !matches!(self.phase, Phase::AwaitingEcho | Phase::Serving)
+            || self
+                .rap_reply
+                .as_ref()
+                .is_some_and(|reply| !matches!(reply.phase, Phase::AwaitingEcho | Phase::Serving))
+        {
+            return None;
+        }
+        let next_id = self.inner_id.wrapping_add(1).max(1);
+        let request = super::message(Sent::InformationRequest, next_id, &5u32.to_be_bytes());
+        if request.len() > usize::from(self.inner_mtu) {
+            return None;
+        }
+        self.inner_id = next_id;
+        Some(wrap(&request, outer_id))
+    }
+
+    /// Withdraw this controller's incomplete parent offer. The case receives
+    /// a single Rescind on its own endpoint before the local session is
+    /// discarded. A staged asset must be left alone for the case to apply.
+    pub fn rescind(&mut self, outer_id: u16) -> Option<Vec<u8>> {
+        if !self.connected || !matches!(self.phase, Phase::AwaitingEcho | Phase::Serving) {
+            return None;
+        }
+        let next_id = self.inner_id.wrapping_add(1).max(1);
+        let request = Message::Rescind {
+            asset: self.relay.asset,
+        }
+        .encode(next_id);
+        self.inner_id = next_id;
+        let frame = wrap(&request, outer_id);
+        self.disconnect();
+        Some(frame)
+    }
+
+    /// Offer a Rap response reconstructed from the case's complete IM4M
+    /// challenge and a ticket for that exact challenge. The caller validates
+    /// the Apple response and its device binding; this layer only sends the
+    /// resulting bytes to the same live UARP case endpoint.
+    pub fn begin_rap_reply(
+        &mut self,
+        challenge: Im4mOffer,
+        bytes: Vec<u8>,
+        outer_id: u16,
+    ) -> Result<Vec<u8>, RapReplyError> {
+        if !self.connected || self.im4m.pending() != Some(challenge) {
+            return Err(RapReplyError::NoCurrentChallenge);
+        }
+        let Some(read) = self
+            .challenge_read
+            .as_ref()
+            .filter(|read| read.offer == challenge)
+        else {
+            return Err(RapReplyError::NoCurrentChallenge);
+        };
+        if self.rap_reply.is_some() {
+            return Err(RapReplyError::AlreadyStarted);
+        }
+        if !valid_rap_reply(&bytes) {
+            return Err(RapReplyError::InvalidAsset);
+        }
+        if bytes.len() <= read.length
+            || word(&bytes, 76) != Some(read.length as u32)
+            || challenge_digest(&bytes[..read.length]) != Some(read.digest)
+        {
+            return Err(RapReplyError::MismatchedChallenge);
+        }
+        // The directions have independent asset namespaces, but keep the
+        // reply distinct from the firmware asset for readable diagnostics.
+        let asset: u16 = if self.relay.asset == 1 { 2 } else { 1 };
+        let descriptor: [u8; 30] = [
+            &b"IM4M"[..],
+            &2u16.to_be_bytes(),
+            &asset.to_be_bytes(),
+            &bytes[12..28],
+            &(bytes.len() as u32).to_be_bytes(),
+            &1u16.to_be_bytes(),
+        ]
+        .concat()
+        .try_into()
+        .expect("fixed-length IM4M descriptor");
+        let next_id = self.inner_id.wrapping_add(1).max(1);
+        let offer = super::message(Sent::AssetAvailable, next_id, &descriptor);
+        if offer.len() > usize::from(self.inner_mtu) {
+            return Err(RapReplyError::InvalidMessageBudget);
+        }
+        self.rap_reply = Some(RapReply {
+            challenge,
+            descriptor,
+            asset,
+            served: vec![0; bytes.len().div_ceil(8)],
+            served_count: 0,
+            bytes,
+            phase: Phase::AwaitingEcho,
+        });
+        self.inner_id = next_id;
+        Ok(wrap(&offer, outer_id))
     }
 
     /// Keep a terminal result, but never carry an in-progress transfer over
@@ -218,6 +739,9 @@ impl<'a> CaseTransfer<'a> {
     pub fn disconnect(&mut self) {
         self.connected = false;
         self.im4m.reset();
+        self.auxiliary = None;
+        self.challenge_read = None;
+        self.rap_reply = None;
         if matches!(self.phase, Phase::AwaitingEcho | Phase::Serving) {
             self.phase = Phase::Interrupted;
         }
@@ -226,22 +750,158 @@ impl<'a> CaseTransfer<'a> {
     /// Consume exactly one whole outer message. An offer acknowledgement
     /// echoes all offer fields. An acknowledgement alone does not mean staged.
     pub fn receive(&mut self, packet: &[u8], outer_id: u16) -> Option<Vec<u8>> {
+        self.receive_checked(packet, outer_id).ok().flatten()
+    }
+
+    /// Like `receive`, but preserves a range hold if a caller restricts
+    /// pre-ticket ROSE reads. The stock A3122 path allows the full payload.
+    pub fn receive_checked(
+        &mut self,
+        packet: &[u8],
+        outer_id: u16,
+    ) -> Result<Option<Vec<u8>>, DeferredRange> {
         if !self.connected {
-            return None;
+            return Ok(None);
         }
-        let (kind, body) = exact_message(packet)?;
+        let Some((kind, body)) = exact_message(packet) else {
+            return Ok(None);
+        };
         if case_route_reset(kind, body) {
             self.disconnect();
-            return None;
+            return Ok(None);
         }
-        if kind != Sent::DownstreamRelay as u16 || body.get(..2)? != CASE.to_be_bytes() {
-            return None;
+        if kind != Sent::DownstreamRelay as u16 || body.get(..2) != Some(&CASE.to_be_bytes()[..]) {
+            return Ok(None);
         }
-        let inner = body.get(2..)?;
-        let (kind, fields) = exact_message(inner)?;
-        let received = Received::parse(inner)?;
+        let Some(inner) = body.get(2..) else {
+            return Ok(None);
+        };
+        let Some((kind, fields)) = exact_message(inner) else {
+            return Ok(None);
+        };
+        let Some(received) = Received::parse(inner) else {
+            return Ok(None);
+        };
+        if kind == Sent::DataResponse as u16
+            && self.auxiliary.as_ref().is_some_and(|auxiliary| {
+                auxiliary.phase == AuxiliaryPhase::Reading
+                    && fields.get(2..4) == Some(&auxiliary.offer.asset.to_be_bytes())
+            })
+        {
+            let auxiliary = self.auxiliary.as_mut().unwrap();
+            if auxiliary.receive(fields).is_err() {
+                tracing::warn!(target: "calvados::rap", "A3122 auxiliary range response invalid");
+                self.disconnect();
+            }
+            return Ok(None);
+        }
+        if kind == Sent::ProcessingAck as u16
+            && self.auxiliary.as_ref().is_some_and(|auxiliary| {
+                auxiliary.phase == AuxiliaryPhase::AwaitingAck
+                    && fields.get(..2) == Some(&auxiliary.offer.asset.to_be_bytes())
+            })
+        {
+            if fields
+                != [
+                    &self.auxiliary.as_ref().unwrap().offer.asset.to_be_bytes()[..],
+                    &1u16.to_be_bytes(),
+                ]
+                .concat()
+            {
+                tracing::warn!(target: "calvados::rap", "A3122 auxiliary receipt confirmation invalid");
+                self.disconnect();
+                return Ok(None);
+            }
+            self.auxiliary = None;
+            tracing::info!(target: "calvados::rap", "A3122 confirmed auxiliary receipt");
+            return Ok(None);
+        }
         let reply_id = self.inner_id.wrapping_add(1).max(1);
         let reply = match received {
+            Received::OfferAck { asset }
+                if self.rap_reply.as_ref().is_some_and(|rap| {
+                    rap.phase == Phase::AwaitingEcho
+                        && asset == rap.asset
+                        && fields == rap.descriptor
+                }) =>
+            {
+                self.rap_reply.as_mut().unwrap().phase = Phase::Serving;
+                None
+            }
+            Received::DataRequest {
+                asset,
+                offset,
+                length,
+            } if fields.len() == 8
+                && self
+                    .rap_reply
+                    .as_ref()
+                    .is_some_and(|rap| rap.phase == Phase::Serving && rap.asset == asset) =>
+            {
+                let rap = self.rap_reply.as_mut().unwrap();
+                let count = usize::from(length.min(self.relay.data_capacity()));
+                let data = usize::try_from(offset).ok().and_then(|start| {
+                    (start <= rap.bytes.len()).then(|| {
+                        &rap.bytes[start..start.saturating_add(count).min(rap.bytes.len())]
+                    })
+                });
+                let response = Message::DataResponse {
+                    status: if data.is_some() {
+                        0
+                    } else {
+                        super::UNKNOWN_ASSET
+                    },
+                    asset,
+                    offset,
+                    requested: length,
+                    data: data.unwrap_or_default(),
+                }
+                .encode(reply_id);
+                if let Some(data) = data
+                    && !data.is_empty()
+                {
+                    rap.mark_served(offset as usize, data.len());
+                }
+                Some(wrap(&response, outer_id))
+            }
+            Received::DataRequest { asset, .. }
+                if self
+                    .rap_reply
+                    .as_ref()
+                    .is_some_and(|rap| rap.asset == asset) =>
+            {
+                // A request before the response offer was echoed (or after
+                // its terminal result) has no active sender to answer it.
+                None
+            }
+            Received::Processing { asset, flags }
+                if fields.len() == 4
+                    && self
+                        .rap_reply
+                        .as_ref()
+                        .is_some_and(|rap| rap.asset == asset) =>
+            {
+                let rap = self.rap_reply.as_mut().unwrap();
+                let next = match Processing::of(flags) {
+                    Processing::Staged if rap.complete() => Phase::Staged,
+                    Processing::Rejected(_, _) => Phase::Rejected(flags),
+                    _ => {
+                        self.disconnect();
+                        return Ok(None);
+                    }
+                };
+                if !matches!(rap.phase, Phase::Serving | Phase::AwaitingEcho) && rap.phase != next {
+                    return Ok(None);
+                }
+                rap.phase = next;
+                if next == Phase::Staged && self.im4m.pending() == Some(rap.challenge) {
+                    self.relay.unlock_rose();
+                }
+                Some(wrap(
+                    &Message::ProcessingAck { asset, flags }.encode(reply_id),
+                    outer_id,
+                ))
+            }
             Received::OfferAck { .. }
                 if self.phase == Phase::AwaitingEcho && fields == &self.offer[HEADER_LEN..] =>
             {
@@ -253,12 +913,14 @@ impl<'a> CaseTransfer<'a> {
                 offset,
                 length,
             } if self.phase == Phase::Serving && fields.len() == 8 => {
-                let reply = self.relay.data_reply(packet, reply_id, outer_id)?;
+                let Some(reply) = self.relay.data_reply_checked(packet, reply_id, outer_id)? else {
+                    return Ok(None);
+                };
                 if asset == self.relay.asset
                     && length != 0
                     && self
                         .relay
-                        .package
+                        .package()
                         .read(offset, 1)
                         .is_some_and(|s| !s.is_empty())
                 {
@@ -270,16 +932,18 @@ impl<'a> CaseTransfer<'a> {
                 if asset == self.relay.asset && fields.len() == 4 =>
             {
                 let next = match Processing::of(flags) {
-                    Processing::Staged if self.served_data => Phase::Staged,
+                    Processing::Staged if self.served_data && self.relay.rose_unlocked() => {
+                        Phase::Staged
+                    }
                     Processing::Rejected(_, _) => Phase::Rejected(flags),
                     _ => {
                         self.disconnect();
-                        return None;
+                        return Ok(None);
                     }
                 };
                 if !matches!(self.phase, Phase::Serving | Phase::AwaitingEcho) && self.phase != next
                 {
-                    return None;
+                    return Ok(None);
                 }
                 self.phase = next;
                 let reply = Message::ProcessingAck { asset, flags }.encode(reply_id);
@@ -290,16 +954,146 @@ impl<'a> CaseTransfer<'a> {
                 self.disconnect();
                 None
             }
-            _ => self
-                .im4m
-                .receive_inner(inner, reply_id)
-                .map(|inner| wrap(&inner, outer_id)),
+            _ if kind == Sent::AssetAvailable as u16
+                && matches!(self.phase, Phase::AwaitingEcho | Phase::Serving)
+                && auxiliary_offer(fields).is_some_and(|offer| {
+                    offer.asset != self.relay.asset
+                        && self
+                            .im4m
+                            .pending()
+                            .is_none_or(|challenge| challenge.asset() != offer.asset)
+                        && self
+                            .rap_reply
+                            .as_ref()
+                            .is_none_or(|rap| rap.asset != offer.asset)
+                        && self.auxiliary.as_ref().is_none_or(|current| {
+                            current.offer.descriptor == offer.descriptor
+                                || (current.phase == AuxiliaryPhase::Reading
+                                    && current.data.is_empty()
+                                    && current.outstanding.is_none())
+                        })
+                }) =>
+            {
+                let offer = auxiliary_offer(fields).unwrap();
+                if self
+                    .auxiliary
+                    .as_ref()
+                    .is_none_or(|current| current.offer.descriptor != offer.descriptor)
+                {
+                    self.auxiliary = Some(AuxiliaryRead::new(offer));
+                    tracing::info!(target: "calvados::rap", tag = offer.name(), size = offer.size, "A3122 auxiliary offer acknowledged");
+                }
+                Some(wrap(
+                    &super::message(Sent::AssetAvailableAck, reply_id, fields),
+                    outer_id,
+                ))
+            }
+            _ => {
+                let had_challenge = self.im4m.pending().is_some();
+                let ack = self.im4m.receive_inner(inner, reply_id);
+                if had_challenge && self.im4m.pending().is_none() {
+                    self.challenge_read = None;
+                    // A withdrawn challenge cannot authorize the reply we
+                    // have already offered, even if an identical descriptor
+                    // appears again with a fresh nonce later.
+                    if self.rap_reply.is_some() && !self.relay.rose_unlocked() {
+                        self.disconnect();
+                    }
+                }
+                ack.map(|inner| wrap(&inner, outer_id))
+            }
         };
         if reply.is_some() {
             self.inner_id = reply_id;
         }
-        reply
+        Ok(reply)
     }
+}
+
+fn word(bytes: &[u8], at: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(
+        bytes.get(at..at.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+/// Hash every immutable byte of an IM4M template. CoreUARP changes only the
+/// total size and payload's data offset/size before appending Rap,Ticket.
+fn challenge_digest(bytes: &[u8]) -> Option<[u8; 32]> {
+    (bytes.len() >= 84).then(|| {
+        let mut digest = Sha256::new();
+        digest.update(&bytes[..8]);
+        digest.update(&bytes[12..76]);
+        digest.update(&bytes[84..]);
+        digest.finalize().into()
+    })
+}
+
+fn rose_data_range(package: &Package) -> Option<Range<u32>> {
+    let bytes = package.bytes();
+    let Message::Offer { length, .. } = package.offer(0) else {
+        unreachable!("Package always offers a SuperBinary")
+    };
+    let headers_at = usize::try_from(word(bytes, 36)?).ok()?;
+    let headers_len = usize::try_from(word(bytes, 40)?).ok()?;
+    let headers_end = headers_at.checked_add(headers_len)?;
+    if headers_len % 40 != 0 || headers_end > length as usize {
+        return None;
+    }
+    let mut found = None;
+    for at in (headers_at..headers_end).step_by(40) {
+        if bytes.get(at + 4..at + 8)? != b"ROSE" {
+            continue;
+        }
+        if found.is_some() {
+            return None;
+        }
+        let start = word(bytes, at + 32)?;
+        let end = start.checked_add(word(bytes, at + 36)?)?;
+        if end > length || end <= start {
+            return None;
+        }
+        found = Some(start..end);
+    }
+    found
+}
+
+fn valid_rap_reply(bytes: &[u8]) -> bool {
+    let Some(size) = u32::try_from(bytes.len()).ok() else {
+        return false;
+    };
+    if !(84..=MAX_IM4M_REPLY).contains(&bytes.len()) {
+        return false;
+    }
+    let Some(asset_metadata_len) = word(bytes, 32) else {
+        return false;
+    };
+    let Some(payload_metadata_at) = 84u32.checked_add(asset_metadata_len) else {
+        return false;
+    };
+    let Some(payload_metadata_len) = word(bytes, 72) else {
+        return false;
+    };
+    let Some(data_at) = payload_metadata_at.checked_add(payload_metadata_len) else {
+        return false;
+    };
+    let Some(ticket_len) = word(bytes, 80) else {
+        return false;
+    };
+    let Some(data_end) = data_at.checked_add(ticket_len) else {
+        return false;
+    };
+    matches!(word(bytes, 0), Some(2 | 3))
+        && word(bytes, 4) == Some(44)
+        && word(bytes, 8) == Some(size)
+        && word(bytes, 36) == Some(44)
+        && word(bytes, 40) == Some(40)
+        && word(bytes, 44) == Some(40)
+        && bytes.get(48..52) == Some(&b"IM4M"[..])
+        && (word(bytes, 28) == Some(84) || (asset_metadata_len == 0 && word(bytes, 28) == Some(0)))
+        && word(bytes, 68) == Some(payload_metadata_at)
+        && word(bytes, 76) == Some(data_at)
+        && ticket_len > 0
+        && data_end == size
 }
 
 // A new announcement, a removal, or a fresh sync on the parent invalidates
@@ -327,6 +1121,138 @@ fn exact_message(packet: &[u8]) -> Option<(u16, &[u8])> {
 mod tests {
     use super::*;
     use crate::superbinary::tests::{package, package_bytes_with_payload};
+    use sha2::Sha256;
+    use std::io::{Cursor, Read};
+
+    fn signed_rose_package() -> (Arc<Package>, Range<u32>, Vec<u8>) {
+        let rose = (0..400).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut bytes = package_bytes_with_payload(b"ROSE", &rose, b"ftab");
+        let metadata_start = bytes.len() as u32;
+        for (tag, value) in [
+            (0x88b2_9100u32, &1u32.to_be_bytes()[..]),
+            (0x88b2_9103u32, &b"Rap"[..]),
+        ] {
+            bytes.extend_from_slice(&tag.to_be_bytes());
+            bytes.extend_from_slice(&(value.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(value);
+        }
+        let metadata_len = bytes.len() as u32 - metadata_start;
+        let total = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&total.to_be_bytes());
+        bytes[68..72].copy_from_slice(&metadata_start.to_be_bytes());
+        bytes[72..76].copy_from_slice(&metadata_len.to_be_bytes());
+        let package = Arc::new(Package::parse(bytes).unwrap());
+        let range = rose_data_range(&package).unwrap();
+        assert_eq!(package.read(range.start, 206), Some(&rose[..206]));
+        (package, range, rose)
+    }
+
+    fn rap_reply_asset(ticket: &[u8]) -> Vec<u8> {
+        let mut bytes = vec![0; 84 + ticket.len()];
+        for (at, word) in [
+            (0, 3u32),
+            (4, 44),
+            (8, bytes.len() as u32),
+            (36, 44),
+            (40, 40),
+            (44, 40),
+            (68, 84),
+            (76, 84),
+            (80, ticket.len() as u32),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        bytes[48..52].copy_from_slice(b"IM4M");
+        bytes[84..].copy_from_slice(ticket);
+        bytes
+    }
+
+    fn rap_reply_asset_v2() -> Vec<u8> {
+        // The observed A3122 challenge has 10 bytes of asset metadata and
+        // 610 bytes of payload metadata, with no ticket in the request.
+        let mut bytes = rap_reply_asset(&[]);
+        bytes.resize(704, 0);
+        for (at, word) in [
+            (0, 2u32),
+            (8, 704),
+            (28, 84),
+            (32, 10),
+            (68, 94),
+            (72, 610),
+            (76, 0),
+        ] {
+            bytes[at..at + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        bytes
+    }
+
+    fn append_rap_ticket(mut challenge: Vec<u8>, ticket: &[u8]) -> Vec<u8> {
+        let start = challenge.len() as u32;
+        challenge[8..12].copy_from_slice(&(start + ticket.len() as u32).to_be_bytes());
+        challenge[76..80].copy_from_slice(&start.to_be_bytes());
+        challenge[80..84].copy_from_slice(&(ticket.len() as u32).to_be_bytes());
+        challenge.extend_from_slice(ticket);
+        challenge
+    }
+
+    fn pull(asset: u16, offset: u32, length: u16) -> Vec<u8> {
+        packet(
+            6,
+            &[
+                &asset.to_be_bytes()[..],
+                &offset.to_be_bytes(),
+                &length.to_be_bytes(),
+            ]
+            .concat(),
+        )
+    }
+
+    fn read_challenge(tx: &mut CaseTransfer<'_>, asset: u16) -> (Im4mOffer, Vec<u8>) {
+        read_challenge_body(tx, asset, rap_reply_asset(&[]))
+    }
+
+    fn read_challenge_body(
+        tx: &mut CaseTransfer<'_>,
+        asset: u16,
+        body: Vec<u8>,
+    ) -> (Im4mOffer, Vec<u8>) {
+        let mut descriptor = im4m_descriptor(asset);
+        descriptor[24..28].copy_from_slice(&(body.len() as u32).to_be_bytes());
+        let offer = packet(5, &descriptor);
+        let challenge = Im4mOffer::parse_inner(&offer).unwrap();
+        assert!(tx.receive(&wrap(&offer, 9), 10).is_some());
+        while let Some(request) = tx.request_im4m_range(11).unwrap() {
+            let Some(Received::Relayed {
+                downstream: CASE,
+                message,
+            }) = Received::parse(&request)
+            else {
+                panic!("expected relayed challenge range")
+            };
+            let Some(Received::DataRequest {
+                asset: requested,
+                offset,
+                length,
+            }) = Received::parse(message)
+            else {
+                panic!("expected challenge range")
+            };
+            assert_eq!(requested, asset);
+            let start = offset as usize;
+            let end = start + length as usize;
+            let response = Message::DataResponse {
+                status: 0,
+                asset,
+                offset,
+                requested: length,
+                data: &body[start..end],
+            }
+            .encode(15);
+            assert!(tx.receive(&wrap(&response, 16), 17).is_none());
+        }
+        assert_eq!(tx.take_im4m_body(), Some((challenge, body.clone())));
+        (challenge, body)
+    }
 
     fn packet(kind: u16, fields: &[u8]) -> Vec<u8> {
         packet_with_id(kind, fields, 1)
@@ -349,6 +1275,806 @@ mod tests {
             &1u16.to_be_bytes(),
         ]
         .concat()
+    }
+
+    fn case_auxiliary_descriptor(
+        tag: &[u8; 4],
+        flags: u16,
+        asset: u16,
+        size: u32,
+        payloads: u16,
+    ) -> Vec<u8> {
+        [
+            &tag[..],
+            &flags.to_be_bytes(),
+            &asset.to_be_bytes(),
+            &8u32.to_be_bytes(),
+            &1u32.to_be_bytes(),
+            &34u32.to_be_bytes(),
+            &0u32.to_be_bytes(),
+            &size.to_be_bytes(),
+            &payloads.to_be_bytes(),
+        ]
+        .concat()
+    }
+
+    fn metrics_body(size: usize) -> Vec<u8> {
+        assert!(size >= 84);
+        let mut body = vec![0; size];
+        for (at, value) in [
+            (0, 3u32),
+            (4, 44),
+            (8, size as u32),
+            (36, 44),
+            (40, 40),
+            (44, 40),
+            (76, 84),
+            (80, (size - 84) as u32),
+        ] {
+            body[at..at + 4].copy_from_slice(&value.to_be_bytes());
+        }
+        body[48..52].copy_from_slice(b"MTIC");
+        body
+    }
+
+    fn drain_auxiliary(tx: &mut CaseTransfer<'_>, body: &[u8]) {
+        let mut expected = 0;
+        while expected < body.len() {
+            assert!(tx.auxiliary_ready());
+            let request = tx.next_auxiliary_message(200).unwrap();
+            let (kind, relay) = exact_message(&request).unwrap();
+            assert_eq!(kind, Sent::DownstreamRelay as u16);
+            assert_eq!(relay[..2], CASE.to_be_bytes());
+            let (kind, fields) = exact_message(&relay[2..]).unwrap();
+            assert_eq!(kind, Sent::DataRequest as u16);
+            let asset = u16::from_be_bytes(fields[..2].try_into().unwrap());
+            let offset = u32::from_be_bytes(fields[2..6].try_into().unwrap());
+            let length = u16::from_be_bytes(fields[6..8].try_into().unwrap());
+            assert_eq!(asset, 1);
+            assert_eq!(offset as usize, expected);
+            assert!((1..=224).contains(&length));
+            assert!(!tx.auxiliary_ready(), "one outstanding request at a time");
+            // The case may return fewer bytes than the host requested.
+            let end = expected + usize::from(length).min(206);
+            let response = Message::DataResponse {
+                status: 0,
+                asset,
+                offset,
+                requested: length,
+                data: &body[expected..end],
+            }
+            .encode(300);
+            assert!(tx.receive(&wrap(&response, 201), 202).is_none());
+            expected = end;
+        }
+        assert!(tx.auxiliary_ready());
+        assert!(tx.auxiliary.as_ref().unwrap().data.is_empty());
+        let confirmation = tx.next_auxiliary_message(203).unwrap();
+        let (_, relay) = exact_message(&confirmation).unwrap();
+        let (kind, fields) = exact_message(&relay[2..]).unwrap();
+        assert_eq!(kind, Sent::Processing as u16);
+        assert_eq!(fields, [0, 1, 0, 1]);
+        assert!(!tx.auxiliary_ready());
+        assert!(
+            tx.receive(&wrap(&packet(0x0f, &[0, 1, 0, 1]), 204), 205)
+                .is_none()
+        );
+        assert!(tx.auxiliary.is_none(), "IM4M may reuse this asset ID");
+    }
+
+    #[test]
+    fn case_auxiliary_assets_are_read_and_confirmed_before_or_after_stock_ack() {
+        for (tag, flags, body) in [
+            (*b"MTIC", 0x000a, metrics_body(308)),
+            (*b"CRSH", 0x008a, vec![0xa5; 310]),
+        ] {
+            for stock_first in [false, true] {
+                let (package, rose_range, rose) = signed_rose_package();
+                let (mut tx, firmware_offer) =
+                    CaseTransfer::offer_rap_owned(package, 7, 242, 5, 100).unwrap();
+                let stock_ack = packet(0x0d, &firmware_offer[8 + HEADER_LEN..]);
+                if stock_first {
+                    assert!(tx.receive(&wrap(&stock_ack, 11), 12).is_none());
+                }
+                let descriptor = case_auxiliary_descriptor(&tag, flags, 1, body.len() as u32, 1);
+                let offer = packet(5, &descriptor);
+                assert_eq!(
+                    tx.receive(&wrap(&offer, 13), 14),
+                    Some(wrap(&packet_with_id(0x0d, &descriptor, 6), 14))
+                );
+                drain_auxiliary(&mut tx, &body);
+                if !stock_first {
+                    assert!(tx.receive(&wrap(&stock_ack, 15), 16).is_none());
+                }
+                assert_eq!(tx.phase(), Phase::Serving);
+                let expected = Message::DataResponse {
+                    status: 0,
+                    asset: 7,
+                    offset: rose_range.start,
+                    requested: 206,
+                    data: &rose[..206],
+                }
+                .encode(tx.inner_id.wrapping_add(1).max(1));
+                assert_eq!(
+                    tx.receive(&wrap(&pull(7, rose_range.start, 206), 17), 18),
+                    Some(wrap(&expected, 18))
+                );
+                // A later dynamic challenge can reuse the same case-owned ID.
+                read_challenge_body(&mut tx, 1, rap_reply_asset(&[]));
+            }
+        }
+    }
+
+    #[test]
+    fn malformed_auxiliary_data_never_receives_success_confirmation() {
+        let (package, _, _) = signed_rose_package();
+        let (mut tx, _) = CaseTransfer::offer_rap_owned(package, 7, 242, 5, 100).unwrap();
+        let descriptor = case_auxiliary_descriptor(b"MTIC", 0x000a, 1, 124, 1);
+        assert!(tx.receive(&wrap(&packet(5, &descriptor), 11), 12).is_some());
+        assert!(tx.next_auxiliary_message(13).is_some());
+        let wrong_echo = Message::DataResponse {
+            status: 0,
+            asset: 1,
+            offset: 0,
+            requested: 123,
+            data: &metrics_body(123),
+        }
+        .encode(14);
+        assert!(tx.receive(&wrap(&wrong_echo, 15), 16).is_none());
+        assert_eq!(tx.phase(), Phase::Interrupted);
+        assert!(!tx.auxiliary_ready());
+
+        let (package, _, _) = signed_rose_package();
+        let (mut tx, _) = CaseTransfer::offer_rap_owned(package, 7, 242, 5, 100).unwrap();
+        assert!(tx.receive(&wrap(&packet(5, &descriptor), 11), 12).is_some());
+        assert!(tx.next_auxiliary_message(13).is_some());
+        let invalid_body = vec![0; 124];
+        let response = Message::DataResponse {
+            status: 0,
+            asset: 1,
+            offset: 0,
+            requested: 124,
+            data: &invalid_body,
+        }
+        .encode(14);
+        assert!(tx.receive(&wrap(&response, 15), 16).is_none());
+        assert_eq!(tx.phase(), Phase::Interrupted);
+    }
+
+    #[test]
+    fn im4m_reusing_auxiliary_id_waits_for_receipt_ack() {
+        let body = metrics_body(124);
+        let (package, _, _) = signed_rose_package();
+        let (mut tx, _) = CaseTransfer::offer_rap_owned(package, 7, 242, 5, 100).unwrap();
+        let auxiliary = case_auxiliary_descriptor(b"MTIC", 0x000a, 1, body.len() as u32, 1);
+        assert!(tx.receive(&wrap(&packet(5, &auxiliary), 11), 12).is_some());
+        let mut im4m = im4m_descriptor(1);
+        im4m[24..28].copy_from_slice(&84u32.to_be_bytes());
+        assert!(tx.receive(&wrap(&packet(5, &im4m), 13), 14).is_some());
+        let before = tx.inner_id;
+        assert_eq!(tx.request_im4m_range(15), Ok(None));
+        assert_eq!(tx.inner_id, before);
+        drain_auxiliary(&mut tx, &body);
+        assert!(tx.request_im4m_range(16).unwrap().is_some());
+    }
+
+    #[test]
+    fn auxiliary_size_and_processing_ack_are_checked() {
+        for (tag, flags) in [(b"MTIC", 0x000a), (b"CRSH", 0x008a)] {
+            let (package, _, _) = signed_rose_package();
+            let (mut tx, _) = CaseTransfer::offer_rap_owned(package, 7, 242, 5, 100).unwrap();
+            let oversized = case_auxiliary_descriptor(tag, flags, 1, MAX_AUXILIARY_SIZE + 1, 1);
+            assert!(tx.receive(&wrap(&packet(5, &oversized), 11), 12).is_none());
+            assert_eq!(tx.inner_id, 5);
+            assert!(!tx.auxiliary_ready());
+        }
+
+        let body = metrics_body(124);
+        let descriptor = case_auxiliary_descriptor(b"MTIC", 0x000a, 1, body.len() as u32, 1);
+        let (package, _, _) = signed_rose_package();
+        let (mut tx, _) = CaseTransfer::offer_rap_owned(package, 7, 242, 5, 100).unwrap();
+        assert!(tx.receive(&wrap(&packet(5, &descriptor), 11), 12).is_some());
+        assert!(tx.next_auxiliary_message(13).is_some());
+        let response = Message::DataResponse {
+            status: 0,
+            asset: 1,
+            offset: 0,
+            requested: 124,
+            data: &body,
+        }
+        .encode(14);
+        assert!(tx.receive(&wrap(&response, 15), 16).is_none());
+        let processing = tx.next_auxiliary_message(17).unwrap();
+        let (_, relay) = exact_message(&processing).unwrap();
+        assert_eq!(
+            exact_message(&relay[2..]).unwrap(),
+            (Sent::Processing as u16, &[0, 1, 0, 1][..])
+        );
+        assert!(
+            tx.receive(&wrap(&packet(0x0f, &[0, 1, 0, 2]), 18), 19)
+                .is_none()
+        );
+        assert_eq!(tx.phase(), Phase::Interrupted);
+    }
+
+    #[test]
+    fn case_auxiliary_offer_echo_keeps_stock_reply_available() {
+        for descriptor in [
+            case_auxiliary_descriptor(b"MTIC", 0x000a, 1, 7573, 6),
+            case_auxiliary_descriptor(b"CRSH", 0x008a, 1, 8308, 1),
+        ] {
+            let (package, rose_range, rose) = signed_rose_package();
+            let (mut tx, firmware_offer) =
+                CaseTransfer::offer_rap_owned(package, 7, 242, 5, 100).unwrap();
+            let auxiliary_offer = packet_with_id(5, &descriptor, 4);
+            assert_eq!(
+                tx.receive(&wrap(&auxiliary_offer, 951), 101),
+                Some(wrap(&packet_with_id(0x0d, &descriptor, 6), 101))
+            );
+            assert!(tx.im4m.pending().is_none());
+            // This unit test checks the echo independently of the caller's
+            // separate read request.
+            assert_eq!(
+                tx.receive(&wrap(&auxiliary_offer, 952), 102),
+                Some(wrap(&packet_with_id(0x0d, &descriptor, 7), 102))
+            );
+            let firmware_echo = packet_with_id(0x0d, &firmware_offer[8 + HEADER_LEN..], 6);
+            assert!(tx.receive(&wrap(&firmware_echo, 953), 103).is_none());
+            assert_eq!(tx.phase(), Phase::Serving);
+            let request = wrap(&pull(7, rose_range.start, 206), 954);
+            let expected = Message::DataResponse {
+                status: 0,
+                asset: 7,
+                offset: rose_range.start,
+                requested: 206,
+                data: &rose[..206],
+            }
+            .encode(8);
+            assert_eq!(
+                tx.receive_checked(&request, 104).unwrap(),
+                Some(wrap(&expected, 104))
+            );
+        }
+    }
+
+    #[test]
+    fn successive_unstarted_auxiliary_offers_leave_stock_phase_unchanged() {
+        let (package, rose_range, rose) = signed_rose_package();
+        let (mut tx, firmware_offer) =
+            CaseTransfer::offer_rap_owned(package, 7, 242, 5, 100).unwrap();
+        for (index, descriptor) in [
+            case_auxiliary_descriptor(b"MTIC", 0x000a, 1, 7573, 6),
+            case_auxiliary_descriptor(b"CRSH", 0x008a, 1, 8308, 1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let reply_id = 6 + index as u16;
+            let outer_id = 101 + index as u16;
+            let offer = packet_with_id(5, &descriptor, 4 + index as u16);
+            assert_eq!(
+                tx.receive(&wrap(&offer, 951 + index as u16), outer_id),
+                Some(wrap(&packet_with_id(0x0d, &descriptor, reply_id), outer_id))
+            );
+        }
+        assert!(tx.im4m.pending().is_none());
+        let firmware_echo = packet_with_id(0x0d, &firmware_offer[8 + HEADER_LEN..], 6);
+        assert!(tx.receive(&wrap(&firmware_echo, 953), 103).is_none());
+        assert_eq!(tx.phase(), Phase::Serving);
+        let request = wrap(&pull(7, rose_range.start, 206), 954);
+        let expected = Message::DataResponse {
+            status: 0,
+            asset: 7,
+            offset: rose_range.start,
+            requested: 206,
+            data: &rose[..206],
+        }
+        .encode(8);
+        assert_eq!(
+            tx.receive_checked(&request, 104).unwrap(),
+            Some(wrap(&expected, 104))
+        );
+    }
+
+    #[test]
+    fn malformed_or_colliding_auxiliary_offer_does_not_consume_a_case_message_id() {
+        let (package, _, _) = signed_rose_package();
+        let (mut tx, _) = CaseTransfer::offer_rap_owned(package, 7, 242, 5, 100).unwrap();
+        let valid = case_auxiliary_descriptor(b"MTIC", 0x000a, 1, 7573, 6);
+        for invalid in [
+            case_auxiliary_descriptor(b"CRSH", 0x008a, 1, 8308, 2),
+            case_auxiliary_descriptor(b"CRSH", 0x000a, 1, 8308, 1),
+            {
+                let mut offer = valid.clone();
+                offer[..4].copy_from_slice(b"CRSH");
+                offer
+            },
+            {
+                let mut offer = valid.clone();
+                offer[4..6].copy_from_slice(&1u16.to_be_bytes());
+                offer
+            },
+            {
+                let mut offer = valid.clone();
+                offer[6..8].fill(0);
+                offer
+            },
+            {
+                let mut offer = valid.clone();
+                offer[6..8].copy_from_slice(&7u16.to_be_bytes());
+                offer
+            },
+            {
+                let mut offer = valid.clone();
+                offer[24..28].fill(0);
+                offer
+            },
+            {
+                let mut offer = valid.clone();
+                offer[28..30].fill(0);
+                offer
+            },
+            valid[..29].to_vec(),
+        ] {
+            assert!(tx.receive(&wrap(&packet(5, &invalid), 951), 101).is_none());
+            assert_eq!(tx.inner_id, 5);
+        }
+        let challenge = packet(5, &im4m_descriptor(3));
+        assert!(tx.receive(&wrap(&challenge, 952), 102).is_some());
+        let id_after_challenge = tx.inner_id;
+        assert!(
+            tx.receive(
+                &wrap(
+                    &packet(5, &case_auxiliary_descriptor(b"MTIC", 0x000a, 3, 7573, 6)),
+                    953
+                ),
+                103
+            )
+            .is_none()
+        );
+        assert_eq!(tx.inner_id, id_after_challenge);
+        assert_eq!(tx.im4m.pending().map(|offer| offer.asset()), Some(3));
+    }
+
+    #[test]
+    fn signing_keepalive_uses_the_case_sequence_until_ticket_completion() {
+        let (package, _, _) = signed_rose_package();
+        let (mut tx, firmware_offer) =
+            CaseTransfer::offer_rap_owned(package, 7, 242, 40, 100).unwrap();
+        assert!(tx.keepalive(101).is_none(), "no challenge yet");
+        let echo = packet(0x0d, &firmware_offer[8 + HEADER_LEN..]);
+        assert!(tx.receive(&wrap(&echo, 1), 102).is_none());
+        let (challenge, _) = read_challenge(&mut tx, 3);
+
+        let inner_id = tx.inner_id.wrapping_add(1).max(1);
+        let request = tx.keepalive(103).unwrap();
+        assert_eq!(
+            request,
+            wrap(&packet_with_id(3, &5u32.to_be_bytes(), inner_id), 103)
+        );
+        assert_eq!(tx.inner_id, inner_id);
+        assert!(
+            tx.keepalive(104).is_some(),
+            "a second read shares the sequence"
+        );
+
+        tx.begin_rap_reply(challenge, rap_reply_asset(b"ticket"), 105)
+            .unwrap();
+        assert!(tx.keepalive(106).is_some(), "ticket echo may be delayed");
+        tx.rap_reply.as_mut().unwrap().phase = Phase::Serving;
+        assert!(
+            tx.keepalive(107).is_some(),
+            "ticket validation may be delayed"
+        );
+        tx.rap_reply.as_mut().unwrap().phase = Phase::Staged;
+        assert!(tx.keepalive(108).is_none(), "ticket already staged");
+        tx.rap_reply.as_mut().unwrap().phase = Phase::Rejected(2);
+        assert!(tx.keepalive(109).is_none(), "ticket rejected");
+        tx.rap_reply.as_mut().unwrap().phase = Phase::Serving;
+        tx.phase = Phase::Rejected(2);
+        assert!(tx.keepalive(110).is_none(), "parent rejected");
+        tx.disconnect();
+        assert!(tx.keepalive(111).is_none(), "no reads after link loss");
+    }
+
+    #[test]
+    fn apply_requires_both_staged_assets_and_a_live_relay() {
+        let (package, _, _) = signed_rose_package();
+        let (mut tx, firmware_offer) =
+            CaseTransfer::offer_rap_owned(package, 7, 242, 40, 100).unwrap();
+        let mut apply = CaseApply::default();
+        assert!(tx.apply_staged(&mut apply, 101).is_none());
+        tx.phase = Phase::Staged;
+        assert!(tx.apply_staged(&mut apply, 101).is_none(), "parent alone");
+        tx.phase = Phase::AwaitingEcho;
+        let echo = packet(0x0d, &firmware_offer[8 + HEADER_LEN..]);
+        assert!(tx.receive(&wrap(&echo, 1), 102).is_none());
+        let (challenge, _) = read_challenge(&mut tx, 3);
+        tx.begin_rap_reply(challenge, rap_reply_asset(b"ticket"), 103)
+            .unwrap();
+        tx.rap_reply.as_mut().unwrap().phase = Phase::Staged;
+        assert!(tx.apply_staged(&mut apply, 104).is_none(), "Rap alone");
+        tx.phase = Phase::Staged;
+        let inner_id = tx.inner_id.wrapping_add(1).max(1);
+        let request = tx.apply_staged(&mut apply, 105).unwrap();
+        assert_eq!(request, wrap(&Message::ApplyStaged.encode(inner_id), 105));
+        assert_eq!(tx.inner_id, inner_id);
+        assert!(tx.apply_staged(&mut apply, 106).is_none(), "one shot");
+        tx.disconnect();
+        assert!(tx.apply_staged(&mut CaseApply::default(), 107).is_none());
+    }
+
+    #[test]
+    fn rescind_withdraws_only_an_incomplete_case_offer_once() {
+        for acknowledged in [false, true] {
+            let (package, _, _) = signed_rose_package();
+            let (mut tx, firmware_offer) =
+                CaseTransfer::offer_rap_owned(package, 7, 242, 40, 100).unwrap();
+            if acknowledged {
+                let echo = packet(0x0d, &firmware_offer[8 + HEADER_LEN..]);
+                assert!(tx.receive(&wrap(&echo, 1), 101).is_none());
+            }
+            let inner_id = tx.inner_id.wrapping_add(1).max(1);
+            let withdrawal = tx.rescind(102).unwrap();
+            assert_eq!(
+                withdrawal,
+                wrap(&Message::Rescind { asset: 7 }.encode(inner_id), 102)
+            );
+            assert_eq!(tx.phase(), Phase::Interrupted);
+            assert!(tx.rescind(103).is_none());
+            assert!(tx.receive(&wrap(&pull(7, 0, 20), 2), 104).is_none());
+        }
+        let (package, _, _) = signed_rose_package();
+        let (mut staged, _) = CaseTransfer::offer_rap_owned(package, 7, 242, 40, 100).unwrap();
+        staged.phase = Phase::Staged;
+        assert!(staged.rescind(105).is_none());
+    }
+
+    #[test]
+    fn signed_case_reply_unlocks_only_after_the_matching_ticket_is_staged() {
+        let (package, rose_range, rose) = signed_rose_package();
+        assert!(matches!(
+            CaseTransfer::offer(&package, 7, 242, 40, 100),
+            Err(CannotOffer::TicketRequired(tag)) if tag == *b"ROSE"
+        ));
+        for (challenge_first, v2) in [(true, false), (false, false), (true, true), (false, true)] {
+            let (mut tx, firmware_offer) =
+                CaseTransfer::offer_rap_owned(package.clone(), 7, 242, 40, 100).unwrap();
+            let body = if v2 {
+                rap_reply_asset_v2()
+            } else {
+                rap_reply_asset(&[])
+            };
+            let challenge = if challenge_first {
+                Some(read_challenge_body(&mut tx, 3, body.clone()).0)
+            } else {
+                None
+            };
+            let firmware_echo = packet(0x0d, &firmware_offer[8 + HEADER_LEN..]);
+            assert!(tx.receive(&wrap(&firmware_echo, 1), 101).is_none());
+            assert_eq!(tx.phase(), Phase::Serving);
+            let prefix_request = wrap(&pull(7, rose_range.start, 206), 5);
+            let expected_prefix = Message::DataResponse {
+                status: 0,
+                asset: 7,
+                offset: rose_range.start,
+                requested: 206,
+                data: &rose[..206],
+            }
+            .encode(tx.inner_id.wrapping_add(1).max(1));
+            assert_eq!(
+                tx.receive_checked(&prefix_request, 102).unwrap(),
+                Some(wrap(&expected_prefix, 102))
+            );
+            let crossing = wrap(&pull(7, rose_range.start, 207), 6);
+            let full = tx.receive_checked(&crossing, 103).unwrap().unwrap();
+            assert_eq!(&full[26..], &rose[..207]);
+            let next = wrap(&pull(7, rose_range.start + 206, 21), 7);
+            let stock = tx.receive_checked(&next, 104).unwrap().unwrap();
+            assert_eq!(&stock[26..], &rose[206..227]);
+            assert!(!tx.rose_unlocked());
+            let challenge =
+                challenge.unwrap_or_else(|| read_challenge_body(&mut tx, 3, body.clone()).0);
+            let mut other = im4m_descriptor(3);
+            other[9] ^= 1;
+            let other = Im4mOffer::parse_inner(&packet(5, &other)).unwrap();
+            assert_eq!(
+                tx.begin_rap_reply(other, rap_reply_asset(b"ticket"), 105),
+                Err(RapReplyError::NoCurrentChallenge)
+            );
+
+            let ticket = vec![0x6a; 409];
+            let response = append_rap_ticket(body, &ticket);
+            let outgoing = tx
+                .begin_rap_reply(challenge, response.clone(), 106)
+                .unwrap();
+            assert_eq!(tx.rap_reply_phase(), Some(Phase::AwaitingEcho));
+            let reply_descriptor = &outgoing[8 + HEADER_LEN..];
+            assert_eq!(&reply_descriptor[..4], b"IM4M");
+            assert_eq!(&reply_descriptor[6..8], &1u16.to_be_bytes());
+            let reply_asset = u16::from_be_bytes([reply_descriptor[6], reply_descriptor[7]]);
+            assert!(
+                tx.receive(&wrap(&packet(0x0d, reply_descriptor), 12), 107)
+                    .is_none()
+            );
+            assert_eq!(tx.rap_reply_phase(), Some(Phase::Serving));
+            let stock = tx.receive_checked(&next, 108).unwrap().unwrap();
+            assert_eq!(&stock[26..], &rose[206..227]);
+            assert!(!tx.rose_unlocked());
+            let wrong_endpoint = Message::Relay {
+                downstream: CASE + 1,
+                message: &pull(reply_asset, 0, 100),
+            }
+            .encode(2);
+            assert!(tx.receive(&wrong_endpoint, 109).is_none());
+            for offset in [0usize, 0]
+                .into_iter()
+                .chain((224..response.len()).step_by(224))
+            {
+                let offset = offset as u32;
+                let wanted = 300;
+                let request = wrap(&pull(reply_asset, offset, wanted), 13);
+                let reply = tx.receive_checked(&request, 110).unwrap().unwrap();
+                let end = (offset as usize + 224).min(response.len());
+                let expected = Message::DataResponse {
+                    status: 0,
+                    asset: reply_asset,
+                    offset,
+                    requested: wanted,
+                    data: &response[offset as usize..end],
+                }
+                .encode(u16::from_be_bytes([reply[12], reply[13]]));
+                assert_eq!(reply, wrap(&expected, 110));
+            }
+            assert!(!tx.rose_unlocked());
+            let ack = tx.receive(&wrap(&packet(9, &[0, reply_asset as u8, 0, 1]), 14), 111);
+            assert!(ack.is_some());
+            assert_eq!(tx.rap_reply_phase(), Some(Phase::Staged));
+            assert!(tx.rose_unlocked());
+            let rose_reply = tx.receive_checked(&next, 112).unwrap().unwrap();
+            assert_eq!(&rose_reply[26..], &rose[206..227]);
+            assert!(
+                tx.receive(&wrap(&packet(9, &[0, 7, 0, 1]), 15), 113)
+                    .is_some()
+            );
+            assert_eq!(tx.phase(), Phase::Staged);
+        }
+    }
+
+    #[test]
+    fn signed_case_refuses_stale_challenge_early_stage_and_cross_session_ticket() {
+        let (package, rose, _) = signed_rose_package();
+        let start = || {
+            CaseTransfer::offer_rap_owned(package.clone(), 7, 242, 1, 1)
+                .unwrap()
+                .0
+        };
+        let mut tx = start();
+        let (challenge, _) = read_challenge(&mut tx, 3);
+        assert!(
+            tx.receive(&wrap(&packet(0x0c, &3u16.to_be_bytes()), 2), 3)
+                .is_some()
+        );
+        assert_eq!(tx.pending_im4m(), None);
+        assert_eq!(
+            tx.begin_rap_reply(challenge, rap_reply_asset(b"ticket"), 4),
+            Err(RapReplyError::NoCurrentChallenge)
+        );
+        let (challenge, _) = read_challenge(&mut tx, 3);
+        let response = rap_reply_asset(b"ticket");
+        let outgoing = tx.begin_rap_reply(challenge, response, 5).unwrap();
+        assert!(
+            tx.receive(&wrap(&packet(0x0d, &outgoing[14..]), 6), 7)
+                .is_none()
+        );
+        assert_eq!(tx.rap_reply_phase(), Some(Phase::Serving));
+        // A stage report without delivery is invalid and cannot remove the
+        // ROSE gate. The transport must restart on a new case session.
+        assert!(tx.receive(&wrap(&packet(9, &[0, 1, 0, 1]), 8), 9).is_none());
+        assert_eq!(tx.phase(), Phase::Interrupted);
+        assert!(!tx.rose_unlocked());
+        assert!(
+            tx.receive_checked(&wrap(&pull(7, rose.start + 206, 1), 10), 11)
+                .unwrap()
+                .is_none()
+        );
+        let fresh = start();
+        assert!(!fresh.rose_unlocked());
+        assert_eq!(fresh.rap_reply_phase(), None);
+    }
+
+    #[test]
+    fn signed_case_v2_reply_rejects_bad_layout_and_changed_challenge() {
+        let (package, _, _) = signed_rose_package();
+        let (mut tx, _) = CaseTransfer::offer_rap_owned(package, 7, 242, 1, 1).unwrap();
+        let (challenge, body) = read_challenge_body(&mut tx, 3, rap_reply_asset_v2());
+        let response = append_rap_ticket(body, b"synthetic ticket");
+        for invalid in [
+            {
+                let mut bytes = response.clone();
+                bytes[0..4].copy_from_slice(&4u32.to_be_bytes());
+                bytes
+            },
+            {
+                let mut bytes = response.clone();
+                bytes[68..72].copy_from_slice(&95u32.to_be_bytes());
+                bytes
+            },
+            {
+                let mut bytes = response.clone();
+                bytes[72..76].copy_from_slice(&u32::MAX.to_be_bytes());
+                bytes
+            },
+            {
+                let mut bytes = response.clone();
+                bytes[76..80].copy_from_slice(&703u32.to_be_bytes());
+                bytes
+            },
+            rap_reply_asset_v2(),
+        ] {
+            assert_eq!(
+                tx.begin_rap_reply(challenge, invalid, 4),
+                Err(RapReplyError::InvalidAsset)
+            );
+        }
+        let mut changed = response.clone();
+        changed[100] ^= 1;
+        assert_eq!(
+            tx.begin_rap_reply(challenge, changed, 5),
+            Err(RapReplyError::MismatchedChallenge)
+        );
+        assert!(tx.begin_rap_reply(challenge, response, 6).is_ok());
+    }
+
+    #[test]
+    #[ignore = "set A3122_IM4M_CAPTURE to the private A3122 challenge body"]
+    fn observed_v2_challenge_accepts_a_synthetic_ticket_offline() {
+        let path = std::env::var_os("A3122_IM4M_CAPTURE").expect("missing A3122_IM4M_CAPTURE");
+        let body = std::fs::read(path).expect("read private challenge body");
+        assert_eq!(body.len(), 704);
+        assert_eq!(word(&body, 0), Some(2));
+
+        let (package, _, _) = signed_rose_package();
+        let (mut tx, _) = CaseTransfer::offer_rap_owned(package, 7, 242, 1, 1).unwrap();
+        let (challenge, body) = read_challenge_body(&mut tx, 3, body);
+        let response = append_rap_ticket(body, b"synthetic ticket");
+        let offer = tx.begin_rap_reply(challenge, response.clone(), 7).unwrap();
+        let descriptor = &offer[8 + HEADER_LEN..];
+        let reply_asset = u16::from_be_bytes([descriptor[6], descriptor[7]]);
+        assert!(tx.receive(&wrap(&packet(0x0d, descriptor), 8), 9).is_none());
+        for offset in (0..response.len()).step_by(224) {
+            assert!(
+                tx.receive_checked(&wrap(&pull(reply_asset, offset as u32, 224), 10), 11)
+                    .unwrap()
+                    .is_some()
+            );
+        }
+        assert!(
+            tx.receive(&wrap(&packet(9, &[0, reply_asset as u8, 0, 1]), 12), 13)
+                .is_some()
+        );
+        assert_eq!(tx.rap_reply_phase(), Some(Phase::Staged));
+        assert!(tx.rose_unlocked());
+    }
+
+    #[test]
+    fn signed_case_rejects_invalid_reply_and_withdrawal_during_delivery() {
+        let (package, _, _) = signed_rose_package();
+        assert!(matches!(
+            CaseTransfer::offer_rap_owned(
+                Arc::new(crate::superbinary::tests::package()),
+                7,
+                242,
+                1,
+                1
+            ),
+            Err(CannotOffer::NotRapCaseAsset)
+        ));
+        let (mut tx, firmware_offer) =
+            CaseTransfer::offer_rap_owned(package, 7, 242, 1, 1).unwrap();
+        assert!(
+            tx.receive(&wrap(&packet(0x0d, &firmware_offer[14..]), 2), 3)
+                .is_none()
+        );
+        let mut descriptor = im4m_descriptor(3);
+        descriptor[24..28].copy_from_slice(&84u32.to_be_bytes());
+        let challenge_offer = packet(5, &descriptor);
+        let challenge = Im4mOffer::parse_inner(&challenge_offer).unwrap();
+        assert!(tx.receive(&wrap(&challenge_offer, 4), 5).is_some());
+        assert_eq!(
+            tx.begin_rap_reply(challenge, rap_reply_asset(b"ticket"), 6),
+            Err(RapReplyError::NoCurrentChallenge)
+        );
+        read_challenge(&mut tx, 3);
+        for invalid in [
+            Vec::new(),
+            rap_reply_asset(&[]),
+            {
+                let mut bytes = rap_reply_asset(b"ticket");
+                bytes[48..52].copy_from_slice(b"ROSE");
+                bytes
+            },
+            {
+                let mut bytes = rap_reply_asset(b"ticket");
+                bytes[76..80].copy_from_slice(&0u32.to_be_bytes());
+                bytes
+            },
+        ] {
+            assert_eq!(
+                tx.begin_rap_reply(challenge, invalid, 6),
+                Err(RapReplyError::InvalidAsset)
+            );
+        }
+        let outgoing = tx
+            .begin_rap_reply(challenge, rap_reply_asset(b"ticket"), 7)
+            .unwrap();
+        assert_eq!(
+            tx.begin_rap_reply(challenge, rap_reply_asset(b"ticket"), 8),
+            Err(RapReplyError::AlreadyStarted)
+        );
+        assert!(tx.receive(&wrap(&pull(1, 0, 20), 9), 10).is_none());
+        assert!(
+            tx.receive(&wrap(&packet(0x0d, &outgoing[14..]), 11), 12)
+                .is_none()
+        );
+        assert_eq!(tx.rap_reply_phase(), Some(Phase::Serving));
+        assert!(
+            tx.receive(&wrap(&packet(0x0c, &3u16.to_be_bytes()), 13), 14)
+                .is_some()
+        );
+        assert_eq!(tx.phase(), Phase::Interrupted);
+        assert!(!tx.rose_unlocked());
+        assert!(tx.receive(&wrap(&pull(1, 0, 20), 15), 16).is_none());
+    }
+
+    #[test]
+    #[ignore = "set A3122_9B47_ZIP to the verified original Apple case archive"]
+    fn stock_9b47_serves_all_original_rose_but_requires_ticket_to_stage() {
+        const ZIP_SHA256: &str = "3ad0de779ca60540795e96388d29193ff7963be3f24b832d2cb711b2a5046201";
+        const PREFIX_SHA256: &str =
+            "3da823b1d8e769721cb50136f0ae4710c120c5b8720ed0c03b76f9606d9c3039";
+        let path = std::env::var_os("A3122_9B47_ZIP").expect("missing A3122_9B47_ZIP");
+        let archive = std::fs::read(path).expect("read case archive");
+        assert_eq!(hex::encode(Sha256::digest(&archive)), ZIP_SHA256);
+        let mut zip = zip::ZipArchive::new(Cursor::new(archive)).unwrap();
+        let mut bytes = Vec::new();
+        zip.by_name("AssetData/Firmware.acsw/firmware.uarp")
+            .unwrap()
+            .read_to_end(&mut bytes)
+            .unwrap();
+        let package = Arc::new(Package::parse(bytes).unwrap());
+        assert_eq!(package.version().to_string(), "9.1.47");
+        let rose = rose_data_range(&package).unwrap();
+        assert_eq!(rose.start, 15_758_161);
+        assert_eq!(rose.end - rose.start, 896_868);
+        let prefix = package.read(rose.start, 206).unwrap().to_vec();
+        assert_eq!(hex::encode(Sha256::digest(&prefix)), PREFIX_SHA256);
+        let (mut tx, offer) =
+            CaseTransfer::offer_rap_owned(package.clone(), 7, 242, 40, 100).unwrap();
+        assert!(
+            tx.receive(&wrap(&packet(0x0d, &offer[14..]), 101), 102)
+                .is_none()
+        );
+        assert_eq!(tx.phase(), Phase::Serving);
+        for at in (rose.start..rose.end).step_by(206) {
+            let count = (rose.end - at).min(206) as u16;
+            let response = tx
+                .receive_checked(&wrap(&pull(7, at, 206), 103), 104)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                &response[26..],
+                package.read(at, count).unwrap(),
+                "stock ROSE range starting at {at}"
+            );
+        }
+        assert!(!tx.rose_unlocked(), "stock bytes are not a Rap ticket");
+        assert!(
+            tx.receive(&wrap(&packet(9, &[0, 7, 0, 1]), 105), 106)
+                .is_none(),
+            "do not acknowledge parent staging without a staged Rap ticket"
+        );
+        assert_eq!(tx.phase(), Phase::Interrupted);
     }
 
     #[test]

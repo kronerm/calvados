@@ -15,6 +15,14 @@ from capture_request import Capture, MAX_BYTES
 from package import im4m_device_parameters, inspect, rap_request_bytes
 
 
+class SigningFailure(ValueError):
+    """A fixed failure stage; never carry device data across the worker pipe."""
+
+    def __init__(self, stage):
+        super().__init__("signing step failed")
+        self.stage = stage
+
+
 def _check_response(client, response):
     # The Rust reader bounds both the wire response and the expanded plist.
     # This worker owns the memfd until the child exits, including on cancellation.
@@ -104,7 +112,7 @@ class CaseSigningSession:
                 self.body = self.capture.observe(event, wire)
             except ValueError:
                 self.close()
-                raise
+                raise SigningFailure(b"C") from None
 
     async def obtain_response(self):
         """Submit a complete offer once. A retired session cannot claim its reply."""
@@ -112,15 +120,27 @@ class CaseSigningSession:
             return None
         self.submitted = True
         body, self.body = self.body, None
-        device = im4m_device_parameters(body, self.components, self.parent)
         try:
-            request = await asyncio.to_thread(rap_request_bytes, self.components, device, self.builder)
+            device = im4m_device_parameters(body, self.components, self.parent)
+        except Exception:
+            raise SigningFailure(b"P") from None
+        try:
+            try:
+                request = await asyncio.to_thread(rap_request_bytes, self.components, device, self.builder)
+            except Exception:
+                raise SigningFailure(b"B") from None
             if self.closed:
                 return None
-            response = await asyncio.to_thread(self._post_if_active, request)
+            try:
+                response = await asyncio.to_thread(self._post_if_active, request)
+            except Exception:
+                raise SigningFailure(b"T") from None
             if self.closed or response is None:
                 return None
-            await asyncio.to_thread(_check_response, self.client, response)
+            try:
+                await asyncio.to_thread(_check_response, self.client, response)
+            except Exception:
+                raise SigningFailure(b"V") from None
             return None if self.closed else response
         except asyncio.CancelledError:
             self.close()

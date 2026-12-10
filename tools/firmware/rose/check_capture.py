@@ -16,14 +16,20 @@ def tlv(tag, value):
 
 
 def request_asset(components, *, identity=None):
-    metadata = tlv(0x88B29101, b"ROSE") + tlv(0x88B29103, b"Rap") + tlv(0x88B29102, b"\x00\x01")
+    asset_metadata = tlv(0x88B29102, b"\x00\x01")
+    metadata = tlv(0x88B29101, b"ROSE") + tlv(0x88B29103, b"Rap")
     metadata += tlv(0x88B29108, b"synthetic-private-marker") if identity is None else identity
     for tag, name in NAMES.items():
         row = tlv(0x88B29111, tag) + tlv(0x88B29112, name.encode())
-        metadata += tlv(0x88B29110, row + tlv(0x88B29113, components["Rap," + name]["Digest"]))
-    size = 84 + len(metadata)
-    header = struct.pack(">3I16x4I", 3, 44, size, 0, 0, 44, 40)
-    return header + struct.pack(">I4s4I4I", 40, b"IM4M", 0, 0, 0, 0, 84, len(metadata), size, 0) + metadata
+        row += (tlv(0x88B29113, components["Rap," + name]["Digest"]) +
+                tlv(0x88B29114, b"\x00\x02") + tlv(0x88B29115, b"\x01\x00") +
+                tlv(0x88B29116, b"\x01\x00") + tlv(0x88B29117, b"\x00\x01"))
+        metadata += tlv(0x88B29110, row)
+    size = 84 + len(asset_metadata) + len(metadata)
+    header = struct.pack(">3I16x4I", 3, 44, size, 84, len(asset_metadata), 44, 40)
+    return (header + struct.pack(">I4s4I4I", 40, b"IM4M", 0, 0, 0, 0,
+                                 84 + len(asset_metadata), len(metadata), size, 0)
+            + asset_metadata + metadata)
 
 
 def fixture(content, endpoint, *, tag=bytes(4), before_offer=(), after_echo=()):
@@ -58,8 +64,11 @@ def check(binary, model, archive, endpoint):
                    str(endpoint) if endpoint else "primary", "9", path]
         path.write_text("\n".join(lines) + "\n")
         result = subprocess.run(command, capture_output=True, check=True, timeout=15)
-        report = json.loads(result.stdout)["payload_metadata"]
-        if (report.get("measured_components") != dict.fromkeys(components, True)
+        inventory = json.loads(result.stdout)
+        report = inventory["payload_metadata"]
+        if (inventory["asset_metadata"].get("parent_asset_id") != 1
+                or "parent_asset_id" in report
+                or report.get("measured_components") != dict.fromkeys(components, True)
                 or not report.get("declares_ROSE") or not report.get("declares_Rap")
                 or b"synthetic-private" in result.stdout):
             raise ValueError("unexpected completed request inventory")
