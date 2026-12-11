@@ -94,6 +94,15 @@ confirms `9.1.47`. Apple's A3122 case archive also says 9B47 and contains
 a different SuperBinary. Both manifests name `AirPods3,4`, so the build
 label and product type alone cannot distinguish the two downloads.
 
+For A3065, CoreUARP in macOS 26.6.1 (25G76) assigns Bluetooth product ID
+`0x2028`. Its `UARPSupportedAccessoryA3065.mobileAssetAppleModelNumber` returns
+the A3064 accessory's model number. Calvados therefore looks up the
+[A3064 earbud catalog](https://mesu.apple.com/assets/com_apple_MobileAsset_UARP_A3064/com_apple_MobileAsset_UARP_A3064.xml)
+when the primary reports A3065. The 9A348 and 9B47 earbud telemetry maps
+also name A3063 and A3065 alongside A3064. The catalog selection can be
+checked offline; a transfer and running-version readback on A3065 hardware
+are still unverified.
+
 ## Calvados (controller side)
 
 `protocol::{uarp, superbinary, update}` and the engine (AGENTS.md has the

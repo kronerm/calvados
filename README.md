@@ -192,10 +192,14 @@ Linux updates have been verified on AirPods Pro 2 (USB-C) from 9A348 to
 app uses the same update engine. See the [hardware results](docs/uarp.md#observed-on-real-pods).
 Still, if an update goes wrong, only Apple can fix it.
 
-**The case isn't updated.** On AirPods Pro 3, the A3063 primary bud uses
-Apple's A3064 earbud catalog. The A3122 charging case has its own package.
+**AirPods Pro 3 earbuds.** Calvados looks up firmware in Apple's A3064
+catalog when the primary reports A3063, A3064 or A3065. For A3065, only
+the catalog lookup and package validation have been tested, offline with
+the original 9B47 archive. A transfer and installation on A3065 hardware
+remain unverified. The A3122 charging case has a separate package.
 
-On AirPods Pro 2 (USB-C), the earbud package also contains case firmware.
+**The case isn't updated.** On AirPods Pro 2 (USB-C), the earbud package
+also contains case firmware.
 Calvados offers the earbud image only. A case on firmware before 9.0 can
 be updated only by an iPhone or Mac that has the AirPods in Find My. From
 9.0 on it can be reached through the buds, which calvados doesn't do yet. To see the
