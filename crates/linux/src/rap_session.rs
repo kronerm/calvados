@@ -22,14 +22,13 @@ use protocol::superbinary::Package;
 use protocol::uarp::{
     self,
     case_apply::{ApplyResponse, CaseApply},
-    case_transfer::{CaseTransfer, Im4mOffer, Phase},
+    case_transfer::{CaseTransfer, Im4mOffer, Phase, validated_rap_range},
 };
+use protocol::update::Refusal;
 use serde_json::{Value, json};
 
 use crate::rose_trace::{Direction, Observer, sent_uarp};
 
-const ROSE_START: u32 = 15_758_161;
-const FIRST_READ: u16 = 206;
 const MODEL_WAIT: Duration = Duration::from_secs(2);
 const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const APPLY_TIMEOUT: Duration = Duration::from_secs(30);
@@ -76,7 +75,7 @@ pub(super) struct Config {
     worker: PathBuf,
     builder: PathBuf,
     descriptor: [u8; 30],
-    prefix: [u8; FIRST_READ as usize],
+    rose: std::ops::Range<u32>,
     /// One explicit firmware attempt per daemon invocation, even if the case
     /// reattaches before its running version changes.
     attempted: AtomicBool,
@@ -102,10 +101,8 @@ impl Config {
         let archive = archive.canonicalize()?;
         let package = firmware_fetch::a3122_9b47_archive(&archive)?;
         let descriptor = package.offer(0).encode(0)[6..].try_into()?;
-        let prefix = package
-            .read(ROSE_START, FIRST_READ)
-            .context("missing ROSE prefix")?
-            .try_into()?;
+        let rose =
+            validated_rap_range(&package).context("unsupported case personalization layout")?;
         Ok(Self {
             peer,
             update_case,
@@ -115,7 +112,7 @@ impl Config {
             worker: rap.join("daemon_signer.py"),
             builder: rap.join("rose-builder"),
             descriptor,
-            prefix,
+            rose,
             attempted: AtomicBool::new(false),
         })
     }
@@ -320,16 +317,21 @@ pub(super) enum Completion {
     NoUpgrade(ExactVersion),
 }
 
+// A read may straddle a payload boundary. Use the actual returned count
+// when attributing an observed response to ROSE.
+fn overlaps_rose(offset: u32, length: u16, rose: &std::ops::Range<u32>) -> bool {
+    length > 0 && offset < rose.end && u64::from(offset) + u64::from(length) > u64::from(rose.start)
+}
+
 struct Transfer {
     parent: u16,
     descriptor: [u8; 30],
-    accepted: bool,
+    descriptor_echoed: bool,
     first_range_logged: bool,
     bytes_sent: u64,
     served: BTreeMap<u64, u64>,
     next_report: u64,
     asset: Option<u16>,
-    rose_requested: bool,
     rose_sent: bool,
     order: Option<Order>,
     deadline: Instant,
@@ -371,6 +373,7 @@ impl CaseModel {
             | "case"
             | "charging case"
             | "airpods"
+            | "airpods charging case"
             | "airpods pro"
             | "airpods pro 3"
             | "airpods pro case"
@@ -396,6 +399,28 @@ enum StaleRoute {
     Case,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HoldWait {
+    PrimaryRole,
+    DeviceInformation,
+    Refused(Refusal),
+}
+
+impl std::fmt::Display for HoldWait {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PrimaryRole => f.write_str("waiting for the AACP primary earbud role"),
+            Self::DeviceInformation => {
+                f.write_str("waiting for the earbud model in AACP Device Information (0x1D)")
+            }
+            Self::Refused(Refusal::WrongModel) => {
+                f.write_str("the reported primary model is outside the tested A3063/A3064 pair")
+            }
+            Self::Refused(reason) => std::fmt::Display::fmt(reason, f),
+        }
+    }
+}
+
 pub(super) struct RapBridge {
     config: Arc<Config>,
     observer: Observer,
@@ -408,6 +433,7 @@ pub(super) struct RapBridge {
     apply: CaseApply,
     case_running: Option<ExactVersion>,
     hold_started: bool,
+    last_hold_wait: Option<HoldWait>,
     hold_acknowledged: bool,
     stale_route: Option<StaleRoute>,
     terminal: Option<Completion>,
@@ -428,6 +454,7 @@ impl RapBridge {
             apply: CaseApply::default(),
             case_running: None,
             hold_started: false,
+            last_hold_wait: None,
             hold_acknowledged: false,
             stale_route: None,
             terminal: None,
@@ -448,21 +475,33 @@ impl RapBridge {
         if !self.config.update_case
             || self.config.attempted.load(Ordering::Acquire)
             || self.hold_started
-            || self.primary.is_none()
         {
             return Vec::new();
         }
         let Some(package) = self.config.buds.as_ref() else {
             return Vec::new();
         };
-        match engine.start_case_relay_hold(package, now) {
-            Ok(effects) => {
-                self.hold_started = true;
-                tracing::info!(target: "calvados::rap", "A3064 link hold offered; waiting for the primary's acknowledgement");
-                effects
+        let wait = if self.primary.is_none() {
+            HoldWait::PrimaryRole
+        } else {
+            match engine.start_case_relay_hold(package, now) {
+                Ok(effects) => {
+                    self.hold_started = true;
+                    tracing::info!(target: "calvados::rap", "A3064 link hold offered; waiting for the primary's acknowledgement");
+                    return effects;
+                }
+                Err(Refusal::WrongModel) if engine.state().firmware.model.is_none() => {
+                    HoldWait::DeviceInformation
+                }
+                Err(reason) => HoldWait::Refused(reason),
             }
-            Err(_) => Vec::new(),
+        };
+        // Battery and ear notifications can repeat while discovery is pending.
+        if self.last_hold_wait != Some(wait) {
+            tracing::info!(target: "calvados::rap", reason = %wait, "waiting to start the primary earbud hold");
+            self.last_hold_wait = Some(wait);
         }
+        Vec::new()
     }
 
     pub fn note_hold_status(&mut self, ready: bool) {
@@ -625,6 +664,7 @@ impl RapBridge {
                     self.stale_route = Some(StaleRoute::Primary);
                     self.end();
                     self.primary = primary;
+                    self.last_hold_wait = None;
                     self.hold_acknowledged = false;
                 }
                 Vec::new()
@@ -1072,13 +1112,12 @@ impl RapBridge {
                 self.transfer = Some(Transfer {
                     parent,
                     descriptor,
-                    accepted: false,
+                    descriptor_echoed: false,
                     first_range_logged: false,
                     bytes_sent: 0,
                     served: Default::default(),
                     next_report: TRANSFER_LOG_STEP,
                     asset: None,
-                    rose_requested: false,
                     rose_sent: false,
                     order: None,
                     deadline: Instant::now() + IDLE_TIMEOUT,
@@ -1088,7 +1127,7 @@ impl RapBridge {
             }
         }
         if let Some(flow) = self.transfer.as_mut()
-            && !flow.observe(event, bytes, tx, asset, &self.config.prefix)
+            && !flow.observe(event, bytes, tx, asset, &self.config)
         {
             self.fail_active();
         }
@@ -1156,7 +1195,7 @@ impl Transfer {
         bytes: &[u8],
         tx: bool,
         asset: Option<u16>,
-        prefix: &[u8],
+        config: &Config,
     ) -> bool {
         let kind = event["event"].as_str().unwrap_or("");
         let parent = asset == Some(self.parent);
@@ -1167,7 +1206,7 @@ impl Transfer {
         }
         if !tx && parent && kind == "processing" && matches!(event["outcome"].as_u64(), Some(1..=4))
         {
-            tracing::info!(target: "calvados::rap", outcome = ?event["outcome"], "A3122 parent processing failed");
+            tracing::info!(target: "calvados::rap", outcome = ?event["outcome"], reason = ?event["reason"], "A3122 reported terminal firmware processing status");
             return false;
         }
         if tx
@@ -1190,14 +1229,14 @@ impl Transfer {
                 if !bytes.ends_with(&self.descriptor) {
                     return false;
                 }
-                if !self.accepted {
+                if !self.descriptor_echoed {
                     self.deadline = Instant::now() + IDLE_TIMEOUT;
-                    tracing::info!(target: "calvados::rap", "A3122 accepted the stock 9B47 offer");
+                    tracing::info!(target: "calvados::rap", "A3122 acknowledged the stock firmware descriptor");
                 }
-                self.accepted = true;
+                self.descriptor_echoed = true;
                 true
             }
-            _ if !self.accepted => return true,
+            _ if !self.descriptor_echoed => return true,
             (false, "offer") if event["tag"] == "IM4M" && event["dynamic"] == true => {
                 if self.asset.is_some() && !child {
                     return false;
@@ -1220,11 +1259,6 @@ impl Transfer {
                     self.first_range_logged = true;
                     tracing::info!(target: "calvados::rap", offset = ?event["offset"], requested = ?event["requested"], "A3122 first stock range requested");
                 }
-                self.rose_requested =
-                    event["offset"] == ROSE_START && event["requested"] == FIRST_READ;
-                if self.rose_requested {
-                    tracing::info!(target:"calvados::rap","case requested the first 206 ROSE bytes");
-                }
                 false
             }
             (true, "range-response") if parent => {
@@ -1237,22 +1271,26 @@ impl Transfer {
                         self.next_report = self.bytes_sent.saturating_add(TRANSFER_LOG_STEP);
                     }
                 }
-                if self.rose_requested
-                    && !self.rose_sent
-                    && event["offset"] == ROSE_START
-                    && event["requested"] == FIRST_READ
-                    && event["actual"] == FIRST_READ
+                // Multiple pulls can arrive before the first reply is sent.
+                // Attribute bytes on the validated outbound response itself.
+                if !self.rose_sent
                     && event["status"] == 0
-                    && bytes.ends_with(prefix)
+                    && let Some(offset) =
+                        event["offset"].as_u64().and_then(|n| u32::try_from(n).ok())
+                    && let Some(actual) =
+                        event["actual"].as_u64().and_then(|n| u16::try_from(n).ok())
+                    && overlaps_rose(offset, actual, &config.rose)
+                    && let Some(stock) = config.package.read(offset, actual)
+                    && stock.len() == usize::from(actual)
+                    && bytes.ends_with(stock)
                 {
                     self.rose_sent = true;
-                    tracing::info!(target:"calvados::rap","controller sent the verified 206 ROSE bytes");
+                    tracing::info!(target:"calvados::rap",offset, actual, "controller sent verified ROSE data");
                     if self.asset.is_some() {
                         self.order = Some(Order::Im4mFirst);
                         tracing::info!(target:"calvados::rap","IM4M offered before the verified ROSE response");
                     }
                 }
-                self.rose_requested = false;
                 false
             }
             (true, "offer-echo" | "range-request") | (false, "range-response") if child => true,
@@ -1344,13 +1382,12 @@ mod diagnostic_tests {
         let mut transfer = Transfer {
             parent: 1,
             descriptor: [0; 30],
-            accepted: true,
+            descriptor_echoed: true,
             first_range_logged: false,
             bytes_sent: 0,
             served: Default::default(),
             next_report: 1,
             asset: None,
-            rose_requested: false,
             rose_sent: false,
             order: None,
             deadline: Instant::now(),

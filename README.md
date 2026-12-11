@@ -236,6 +236,9 @@ calvados daemon-case-9b47 PAIRED_BT_ADDRESS CASE_ZIP BUDS_ZIP
 Begin with both earbuds seated, the case powered by USB-C and the lid open. The command
 keeps the primary earbud's Bluetooth link across lid closure by offering the
 A3064 image, serving at most 10% of its original FTAB without staging it.
+If the session pauses after connecting, the daemon reports what the primary
+is waiting for. In particular, battery notifications can arrive before the
+AACP Device Information message that identifies the earbud model.
 Close the lid when Calvados reports the hold ready. The case then appears as
 downstream endpoint 1. Calvados checks its active version, serves the original
 A3122 firmware including all of ROSE, reads the case's IM4M challenge and

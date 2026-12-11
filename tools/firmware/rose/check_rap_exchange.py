@@ -16,7 +16,7 @@ from threading import Event
 from unittest.mock import patch
 
 from check_capture import fixture, request_asset, tlv
-from package import PREFIX, inspect
+from package import inspect
 from session_signer import CaseSigningSession
 from test_apple_tss import local_tss
 
@@ -103,7 +103,7 @@ def check_im4m_paths(tmp, builder, client, archive, components, stock):
     # The incoming IM4M asset and timing are synthetic. Read the actual range
     # from the pinned unmodified A3122 ZIP, independently of the trace decoder.
     offset = stock["ROSE"]["data_offset"]
-    with zipfile.ZipFile(archive) as source, source.open(PREFIX + "firmware.uarp") as image:
+    with zipfile.ZipFile(archive) as source, source.open(stock["image_entry"]) as image:
         image.seek(offset)
         prefix = image.read(206)
     assert hashlib.sha256(prefix).hexdigest() == "3da823b1d8e769721cb50136f0ae4710c120c5b8720ed0c03b76f9606d9c3039"

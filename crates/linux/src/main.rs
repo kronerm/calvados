@@ -458,12 +458,12 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
         }
         // A send-side failure (for example a signer that could not start)
         // can retire the case bridge after the packet branch has returned.
-        if aacp
+        if let Some(outcome) = aacp
             .session_mut()
             .and_then(|session| session.rap.as_mut())
             .and_then(rap_session::RapBridge::take_terminal)
-            .is_some()
         {
+            log_case_completion(outcome);
             for effect in engine.cancel_update() {
                 if let Err(e) = perform(daemon, aacp.session_mut(), effect, &mut observer).await {
                     aacp.down(daemon, &mut engine, &e);
@@ -506,38 +506,7 @@ fn handle_packets(
             bridge.note_hold_status(engine.case_relay_hold_ready());
             bridge.discard_stale(&mut effects);
             if let Some(outcome) = bridge.take_terminal() {
-                match outcome {
-                    rap_session::Completion::Apply(reply)
-                        if reply.outcome() == ApplyOutcome::Applied =>
-                    {
-                        tracing::info!(
-                            target: "calvados::rap", status = reply.status, flags = reply.flags,
-                            "A3122 reports staged assets applied; verify the active version after restart"
-                        )
-                    }
-                    rap_session::Completion::Apply(reply)
-                        if reply.outcome() == ApplyOutcome::NeedsRestart =>
-                    {
-                        tracing::info!(
-                            target: "calvados::rap", status = reply.status, flags = reply.flags,
-                            "A3122 needs a restart to apply staged assets; verify the active version afterward"
-                        )
-                    }
-                    rap_session::Completion::Apply(reply) => tracing::warn!(
-                        target: "calvados::rap", status = reply.status, flags = reply.flags,
-                        "A3122 did not confirm staged assets applied; inspect status and flags"
-                    ),
-                    rap_session::Completion::ApplyUnconfirmed => tracing::warn!(
-                        target: "calvados::rap", "A3122 Apply outcome unknown; verify running version before retry"
-                    ),
-                    rap_session::Completion::NoUpgrade(running) => tracing::info!(
-                        target: "calvados::rap", %running,
-                        "A3122 running version is already 9B47 or newer; no firmware offered"
-                    ),
-                    rap_session::Completion::Transfer(phase) => tracing::info!(
-                        target: "calvados::rap", ?phase, "A3122 transfer ended without confirmed Apply response"
-                    ),
-                }
+                log_case_completion(outcome);
                 // Release the separate bud hold only after the
                 // terminal frame has entered the send queue.
                 effects.extend(engine.cancel_update());
@@ -545,6 +514,46 @@ fn handle_packets(
         }
     }
     effects
+}
+
+fn log_case_completion(outcome: rap_session::Completion) {
+    match outcome {
+        rap_session::Completion::Apply(reply) if reply.outcome() == ApplyOutcome::Applied => {
+            tracing::info!(
+                target: "calvados::rap", status = reply.status, flags = reply.flags,
+                "A3122 reports staged assets applied; verify the active version after restart"
+            )
+        }
+        rap_session::Completion::Apply(reply) if reply.outcome() == ApplyOutcome::NeedsRestart => {
+            tracing::info!(
+                target: "calvados::rap", status = reply.status, flags = reply.flags,
+                "A3122 needs a restart to apply staged assets; verify the active version afterward"
+            )
+        }
+        rap_session::Completion::Apply(reply) => tracing::warn!(
+            target: "calvados::rap", status = reply.status, flags = reply.flags,
+            "A3122 did not confirm staged assets applied; inspect status and flags"
+        ),
+        rap_session::Completion::ApplyUnconfirmed => tracing::warn!(
+            target: "calvados::rap", "A3122 Apply outcome unknown; verify running version before retry"
+        ),
+        rap_session::Completion::NoUpgrade(running) => tracing::info!(
+            target: "calvados::rap", %running,
+            "A3122 running version is already 9B47 or newer; no firmware offered"
+        ),
+        rap_session::Completion::Transfer(protocol::uarp::case_transfer::Phase::Rejected(
+            flags,
+        )) => {
+            tracing::warn!(
+                target: "calvados::rap", flags = format_args!("{flags:#06x}"),
+                processing = ?protocol::uarp::Processing::of(flags),
+                "A3122 rejected the firmware asset"
+            )
+        }
+        rap_session::Completion::Transfer(phase) => tracing::info!(
+            target: "calvados::rap", ?phase, "A3122 transfer ended without confirmed Apply response"
+        ),
+    }
 }
 
 fn cancel_update(
@@ -564,7 +573,9 @@ fn cancel_update(
                 .into_iter()
                 .map(Effect::Send),
         );
-        bridge.take_terminal();
+        if let Some(outcome) = bridge.take_terminal() {
+            log_case_completion(outcome);
+        }
     }
     effects.extend(engine.cancel_update());
     effects

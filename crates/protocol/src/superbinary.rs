@@ -204,19 +204,42 @@ impl Package {
         })
     }
 
+    /// Find a single nonempty tagged payload whose bytes are exclusively its own.
+    /// This is required before attributing a stock range to a signed component.
+    pub(crate) fn isolated_payload(&self, tag: [u8; 4]) -> Option<Range<u32>> {
+        let mut matches = self.payloads.iter().filter(|payload| payload.tag == tag);
+        let selected = matches.next()?;
+        let data = &selected.data;
+        if matches.next().is_some() || data.is_empty() {
+            return None;
+        }
+        let overlaps = |other: &Range<u32>| {
+            !other.is_empty() && data.start < other.end && other.start < data.end
+        };
+        let headers = range(&self.bytes, 36, self.length, "payload headers").ok()?;
+        let metadata = range(&self.bytes, 28, self.length, "metadata").ok()?;
+        if headers.start < HEADER_LEN
+            || overlaps(&(0..HEADER_LEN))
+            || overlaps(&headers)
+            || overlaps(&metadata)
+            || self.payloads.iter().any(|payload| {
+                overlaps(&payload.metadata)
+                    || (payload.at != selected.at && overlaps(&payload.data))
+            })
+        {
+            return None;
+        }
+        Some(data.clone())
+    }
+
     /// Payloads that require Apple signing during a case transfer. The earbuds
     /// only consume FTAB; their update path need not inspect other payloads.
     pub fn case_ticket_requirements(&self) -> Result<Vec<([u8; 4], &str)>, PackageError> {
-        let headers = range(&self.bytes, 36, self.length, "payload headers")?;
-        if (headers.end - headers.start) % PAYLOAD_HEADER_LEN != 0 {
-            return Err(PackageError::Range("partial payload header"));
-        }
         let mut required = Vec::new();
-        for at in (headers.start..headers.end).step_by(PAYLOAD_HEADER_LEN as usize) {
-            let metadata = range(&self.bytes, at + 24, self.length, "payload metadata")?;
+        for payload in &self.payloads {
             let mut personalize = None;
             let mut prefix = None;
-            for (kind, value) in tlvs(slice(&self.bytes, &metadata))? {
+            for (kind, value) in tlvs(slice(&self.bytes, &payload.metadata))? {
                 match kind {
                     0x88B2_9100 if personalize.is_none() => {
                         let word = value.try_into().map_err(|_| PackageError::MetadataTlv)?;
@@ -232,13 +255,10 @@ impl Package {
                 }
             }
             if personalize == Some(true) {
-                let tag = self.bytes[at as usize + 4..at as usize + 8]
-                    .try_into()
-                    .map_err(|_| PackageError::Range("payload tag"))?;
                 let prefix = prefix
                     .filter(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric()))
                     .ok_or(PackageError::MetadataTlv)?;
-                required.push((tag, prefix));
+                required.push((payload.tag, prefix));
             }
         }
         Ok(required)

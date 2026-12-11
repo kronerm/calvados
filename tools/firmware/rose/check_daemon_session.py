@@ -13,7 +13,7 @@ from pathlib import Path
 
 from check_capture import fixture, request_asset, tlv
 from check_rap_exchange import simulated_tss
-from package import PREFIX, inspect
+from package import inspect
 from test_apple_tss import Fixture, local_tss
 
 
@@ -92,7 +92,7 @@ class WaitForKeepalive(Fixture):
 
 def check(archive, builder, client):
     stock, _, components = inspect("A3122", archive)
-    with zipfile.ZipFile(archive) as source, source.open(PREFIX + "firmware.uarp") as image:
+    with zipfile.ZipFile(archive) as source, source.open(stock["image_entry"]) as image:
         image.seek(stock["ROSE"]["data_offset"])
         prefix = image.read(206)
     assert hashlib.sha256(prefix).hexdigest() == "3da823b1d8e769721cb50136f0ae4710c120c5b8720ed0c03b76f9606d9c3039"

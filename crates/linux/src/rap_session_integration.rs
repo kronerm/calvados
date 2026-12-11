@@ -125,6 +125,17 @@ fn word32(bytes: &[u8]) -> u32 {
 }
 
 fn data_response(harness: &mut VirtualCase, asset: u16, offset: u32, length: u16, expected: &[u8]) {
+    let frame = stock_reply(harness, asset, offset, length, expected);
+    harness.send_host(&frame);
+}
+
+fn stock_reply(
+    harness: &mut VirtualCase,
+    asset: u16,
+    offset: u32,
+    length: u16,
+    expected: &[u8],
+) -> Vec<u8> {
     let request = [
         &asset.to_be_bytes()[..],
         &offset.to_be_bytes(),
@@ -135,7 +146,6 @@ fn data_response(harness: &mut VirtualCase, asset: u16, offset: u32, length: u16
     let [frame] = frames.as_slice() else {
         panic!("expected one stock data response")
     };
-    harness.send_host(frame);
     let returned = inner(frame);
     assert_eq!(word16(&returned[..2]), 7);
     let fields = &returned[6..];
@@ -145,6 +155,7 @@ fn data_response(harness: &mut VirtualCase, asset: u16, offset: u32, length: u16
     assert_eq!(word16(&fields[8..10]), length);
     assert_eq!(word16(&fields[10..12]) as usize, expected.len());
     assert_eq!(&fields[12..], expected);
+    frames.into_iter().next().unwrap()
 }
 
 fn query_case(harness: &mut VirtualCase) {
@@ -259,7 +270,7 @@ async fn daemon_session_over_loopback() {
                 | (Some(Order::RoseDataFirst), "rose-first")
                 | (None, "unknown")
         ),
-        "order must follow an actual matching request and successful data write"
+        "order must follow a successful, byte-verified stock write"
     );
 
     let outcome = fs::read_to_string(dir.join("expected")).unwrap();
@@ -358,7 +369,19 @@ async fn daemon_case_update_over_loopback() {
     let rose_end = offset("ROSE_END");
     assert_eq!(rose_end - rose, 896_868);
     let read_stock_rose = |harness: &mut VirtualCase| {
-        let mut at = rose;
+        // A request which ends exactly at ROSE contains no ROSE bytes. The
+        // next read crosses that boundary with a single stock ROSE byte.
+        let start = rose - 1;
+        data_response(harness, 7, start, 1, package.read(start, 1).unwrap());
+        assert!(!harness.bridge.transfer.as_ref().unwrap().rose_sent);
+        let crossing = stock_reply(harness, 7, start, 2, package.read(start, 2).unwrap());
+        // Both replies queue before the transport performs either write.
+        let repeat = stock_reply(harness, 7, start, 1, package.read(start, 1).unwrap());
+        assert!(!harness.bridge.transfer.as_ref().unwrap().rose_sent);
+        harness.send_host(&crossing);
+        assert!(harness.bridge.transfer.as_ref().unwrap().rose_sent);
+        harness.send_host(&repeat);
+        let mut at = rose + 1;
         while at < rose_end {
             let count = (rose_end - at).min(206) as u16;
             data_response(harness, 7, at, count, package.read(at, count).unwrap());
@@ -652,6 +675,7 @@ fn case_offer_requires_an_older_running_version_on_this_relay() {
         for (status, name, eligible) in [
             (0, b"A3122\0".as_slice(), true),
             (0, b"AirPods Pro", true),
+            (0, b"AirPods Charging Case", true),
             (1, b"", true),
             (0, b"OTHER", false),
             (0, b"A2968", false),

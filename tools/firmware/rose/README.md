@@ -56,8 +56,11 @@ calvados firmware inspect-rap-response saved-tss-response
 ```
 
 Supply the decoded Rap fields from the same case session as the request.
-The helper checks the stock ZIP against its catalog digest and gets the
-three measured components from ROSE. The device contributes the ECID and
+The helper verifies the full ZIP against its catalog digest, follows the
+bundle and image filenames in the two Info.plist files, and checks the
+case build and version against the manifest and SuperBinary header.
+It locates ROSE from the payload table and verifies the SHA-384 digest
+of each of the three known components. The device contributes the ECID and
 challenge fields. For a manually supplied plist, `Rap,Nonce` must contain
 the value required by that request path. The captured dynamic IM4M path maps
 its 32-byte nonce hash to `Rap,Nonce` and separately validates its raw nonce.

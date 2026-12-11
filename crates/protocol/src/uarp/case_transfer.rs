@@ -23,6 +23,7 @@ pub enum CannotOffer {
     InvalidPackage(PackageError),
     TicketRequired([u8; 4]),
     NotRapCaseAsset,
+    UnsupportedRapFormat(u32),
     InvalidMessageBudget,
 }
 
@@ -38,6 +39,10 @@ impl std::fmt::Display for CannotOffer {
             Self::NotRapCaseAsset => {
                 out.write_str("expected one ROSE payload requiring Rap signing")
             }
+            Self::UnsupportedRapFormat(format) => write!(
+                out,
+                "A3122 Rap signing requires SuperBinary format 3, found {format}"
+            ),
             Self::InvalidMessageBudget => out.write_str("insufficient case message budget"),
         }
     }
@@ -449,14 +454,7 @@ impl<'a> CaseTransfer<'a> {
         inner_id: u16,
         outer_id: u16,
     ) -> Result<(CaseTransfer<'static>, Vec<u8>), CannotOffer> {
-        if package
-            .case_ticket_requirements()
-            .map_err(CannotOffer::InvalidPackage)?
-            != vec![(*b"ROSE", "Rap")]
-        {
-            return Err(CannotOffer::NotRapCaseAsset);
-        }
-        let rose = rose_data_range(&package).ok_or(CannotOffer::NotRapCaseAsset)?;
+        let rose = validated_rap_range(&package)?;
         let rose_len = rose.end - rose.start;
         let mut relay =
             CaseRelay::owned(package, asset, inner_mtu).ok_or(CannotOffer::InvalidMessageBudget)?;
@@ -1028,33 +1026,24 @@ fn challenge_digest(bytes: &[u8]) -> Option<[u8; 32]> {
     })
 }
 
-fn rose_data_range(package: &Package) -> Option<Range<u32>> {
-    let bytes = package.bytes();
-    let Message::Offer { length, .. } = package.offer(0) else {
-        unreachable!("Package always offers a SuperBinary")
-    };
-    let headers_at = usize::try_from(word(bytes, 36)?).ok()?;
-    let headers_len = usize::try_from(word(bytes, 40)?).ok()?;
-    let headers_end = headers_at.checked_add(headers_len)?;
-    if headers_len % 40 != 0 || headers_end > length as usize {
-        return None;
+/// Check the complete personalization profile before opening a case relay.
+/// Unknown signing domains or additional personalized components need their
+/// own implementation before this controller can stage the asset.
+pub fn validated_rap_range(package: &Package) -> Result<Range<u32>, CannotOffer> {
+    let format =
+        word(package.bytes(), 0).ok_or(CannotOffer::InvalidPackage(PackageError::TooShort))?;
+    if format != 3 {
+        return Err(CannotOffer::UnsupportedRapFormat(format));
     }
-    let mut found = None;
-    for at in (headers_at..headers_end).step_by(40) {
-        if bytes.get(at + 4..at + 8)? != b"ROSE" {
-            continue;
-        }
-        if found.is_some() {
-            return None;
-        }
-        let start = word(bytes, at + 32)?;
-        let end = start.checked_add(word(bytes, at + 36)?)?;
-        if end > length || end <= start {
-            return None;
-        }
-        found = Some(start..end);
+    let required = package
+        .case_ticket_requirements()
+        .map_err(CannotOffer::InvalidPackage)?;
+    if required.as_slice() != [(*b"ROSE", "Rap")] {
+        return Err(CannotOffer::NotRapCaseAsset);
     }
-    found
+    package
+        .isolated_payload(*b"ROSE")
+        .ok_or(CannotOffer::NotRapCaseAsset)
 }
 
 fn valid_rap_reply(bytes: &[u8]) -> bool {
@@ -1142,9 +1131,87 @@ mod tests {
         bytes[68..72].copy_from_slice(&metadata_start.to_be_bytes());
         bytes[72..76].copy_from_slice(&metadata_len.to_be_bytes());
         let package = Arc::new(Package::parse(bytes).unwrap());
-        let range = rose_data_range(&package).unwrap();
+        let range = validated_rap_range(&package).unwrap();
         assert_eq!(package.read(range.start, 206), Some(&rose[..206]));
         (package, range, rose)
+    }
+
+    #[test]
+    fn rap_preflight_requires_the_format_supported_by_the_signer() {
+        let (stock, original, _) = signed_rose_package();
+        for format in 0..=4u32 {
+            let mut bytes = stock.bytes().to_vec();
+            bytes[..4].copy_from_slice(&format.to_be_bytes());
+            let package = Package::parse(bytes).unwrap();
+            let range = validated_rap_range(&package);
+            if format == 3 {
+                assert_eq!(range.unwrap(), original);
+            } else {
+                assert!(
+                    matches!(range, Err(CannotOffer::UnsupportedRapFormat(found)) if found == format)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn preflight_refuses_an_unknown_personalization_domain() {
+        let (stock, original, _) = signed_rose_package();
+        assert_eq!(validated_rap_range(&stock).unwrap(), original);
+        let mut bytes = stock.bytes().to_vec();
+        // Keep the flag, payload and lengths; change only the signing domain.
+        let prefix = bytes.strip_suffix(b"Rap").unwrap().len();
+        bytes[prefix..].copy_from_slice(b"New");
+        let unknown = Package::parse(bytes).unwrap();
+        assert!(matches!(
+            validated_rap_range(&unknown),
+            Err(CannotOffer::NotRapCaseAsset)
+        ));
+    }
+
+    #[test]
+    fn stock_rose_is_located_by_tag_and_declared_range() {
+        let (stock, original, data) = signed_rose_package();
+        let mut bytes = stock.bytes().to_vec();
+        // Keep all payload bytes, but move both the data and the descriptor table.
+        let moved = bytes.len() as u32;
+        bytes.extend_from_slice(&data);
+        let table = bytes.len();
+        let mut headers = bytes[44..124].to_vec();
+        headers[32..36].copy_from_slice(&moved.to_be_bytes());
+        headers.rotate_left(40);
+        bytes.extend_from_slice(&headers);
+        let total = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&total.to_be_bytes());
+        bytes[36..40].copy_from_slice(&(table as u32).to_be_bytes());
+        let parse = |bytes| {
+            Package::parse(bytes)
+                .ok()
+                .and_then(|p| validated_rap_range(&p).ok())
+        };
+        assert_ne!(original.start, moved);
+        assert_eq!(parse(bytes.clone()), Some(moved..moved + data.len() as u32));
+
+        // A new component or an unreadable descriptor cannot stand in for ROSE.
+        let mut unknown = bytes.clone();
+        unknown[table + 44..table + 48].copy_from_slice(b"NEXT");
+        assert_eq!(parse(unknown), None);
+        let mut short = bytes.clone();
+        short[table + 40..table + 44].copy_from_slice(&32u32.to_be_bytes());
+        assert_eq!(parse(short), None);
+        let mut overlapping = bytes.clone();
+        let ftab_start = overlapping[table + 32..table + 36].to_vec();
+        overlapping[table + 72..table + 76].copy_from_slice(&ftab_start);
+        assert_eq!(parse(overlapping), None);
+        let mut empty = bytes.clone();
+        empty[table + 76..table + 80].fill(0);
+        assert_eq!(parse(empty), None);
+
+        bytes.extend_from_slice(&headers[40..80]);
+        let total = bytes.len() as u32;
+        bytes[8..12].copy_from_slice(&total.to_be_bytes());
+        bytes[40..44].copy_from_slice(&120u32.to_be_bytes());
+        assert_eq!(parse(bytes), None);
     }
 
     fn rap_reply_asset(ticket: &[u8]) -> Vec<u8> {
@@ -2044,7 +2111,7 @@ mod tests {
             .unwrap();
         let package = Arc::new(Package::parse(bytes).unwrap());
         assert_eq!(package.version().to_string(), "9.1.47");
-        let rose = rose_data_range(&package).unwrap();
+        let rose = validated_rap_range(&package).unwrap();
         assert_eq!(rose.start, 15_758_161);
         assert_eq!(rose.end - rose.start, 896_868);
         let prefix = package.read(rose.start, 206).unwrap().to_vec();

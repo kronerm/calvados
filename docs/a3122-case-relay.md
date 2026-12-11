@@ -237,6 +237,9 @@ the Bluetooth link open across lid closure. Calvados never stages this
 temporary offer and retires it after about 30 minutes. Start with both
 earbuds seated, USB-C power connected and the lid open. When Calvados
 reports that the earbud hold is ready, close the lid.
+During startup, the daemon reports changes in the reason for waiting,
+including an unknown primary role, a missing earbud model, or a reported
+model outside the A3063/A3064 pair.
 When endpoint 1 appears and is identified, the host offers the unmodified
 Apple A3122 9B47 archive through the primary earbud. It serves requested
 stock case bytes, including all of ROSE. If the case offers an IM4M challenge,
@@ -254,6 +257,14 @@ already reporting 9B47 or newer receives no stock offer. An explicit
 including while the controller is still waiting for the case. USB-C supplies
 power; UARP uses Bluetooth through the earbud. This mode is isolated from the
 normal earbud update and Android.
+
+The case can echo the complete offer descriptor (`0x0D`) and immediately
+deny it in a processing notification (`0x09`), before asking for any
+firmware. One A3122 session returned flags `0x0202` at that point. UARP
+defines these as upload denied with reason “priority activity.” The
+capture does not identify that activity. The signing service was never
+contacted in that session. An Apply reply and a fresh running-version
+read are separate, later observations.
 
 The full signing and reply path has been exercised offline with a captured
 challenge and a simulated signing response. The isolated test uses the real

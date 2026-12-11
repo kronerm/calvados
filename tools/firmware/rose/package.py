@@ -5,6 +5,7 @@ import io
 import json
 import os
 import plistlib
+import shutil
 import struct
 import subprocess
 import tempfile
@@ -18,7 +19,6 @@ CATALOG = {
     "A3064": (12531705, "cbfe1a82638fbc9a52f0f054b730bbc158fcf10745a68cb0dc705622ed1e9b2a"),
 }
 NAMES = {b"rkos": "RTKitOS", b"sbd1": "SoftwareBinaryDsp1", b"icnf": "RTKitIOConfig"}
-PREFIX = "AssetData/Firmware.acsw/"
 
 
 def span(data, offset, size):
@@ -70,6 +70,8 @@ def measurements(metadata, entries):
             continue
         row = unique(tlvs(value))
         tag, name, digest = row[0x88B29111], row[0x88B29112], row[0x88B29113]
+        if row.keys() - range(0x88B29111, 0x88B29118) or row.get(0x88B29114) != b"\x00\x02":
+            raise ValueError("unsupported stock ROSE measurement fields or hash")
         if (tag not in NAMES or tag not in entries or name != NAMES[tag].encode()
                 or hashlib.sha384(entries[tag]).digest() != digest):
             raise ValueError("ROSE name or measurement mismatch")
@@ -81,23 +83,71 @@ def measurements(metadata, entries):
     return {"Rap," + NAMES[tag]: {"Digest": digest} for tag, digest in result.items()}
 
 
+def archive_image(raw, model, build):
+    """Follow the verified MobileAsset's bundle and image declarations."""
+    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
+        if len(set(archive.namelist())) != len(archive.infolist()):
+            raise ValueError("duplicate firmware archive member")
+
+        def member(name, limit):
+            entry = archive.getinfo(name)
+            if entry.file_size > limit:
+                raise ValueError("oversized firmware entry")
+            # ZipExtFile.read() inflates a whole member in one allocation.
+            # Read in chunks to keep the inflation buffer small for the image.
+            with archive.open(entry) as stream, io.BytesIO() as data:
+                shutil.copyfileobj(stream, data)
+                return data.getvalue()
+
+        def filename(value):
+            if not isinstance(value, str) or value in ("", ".", "..") or any(c in value for c in "/\\\0"):
+                raise ValueError("invalid firmware member name")
+            return value
+
+        info = plistlib.loads(member("Info.plist", 1 << 20), dict_type=UniqueKeys)
+        asset = info["MobileAssetProperties"]
+        bundle = filename(asset["FirmwareBundle"])
+        prefix = f"AssetData/{bundle}/"
+        inner = plistlib.loads(member(prefix + "Info.plist", 1 << 20), dict_type=UniqueKeys)
+        if inner["CFBundleIdentifier"] != f"com.apple.accessory.updater.payload.{model}":
+            raise ValueError("unexpected embedded firmware bundle")
+        manifest = plistlib.loads(member(prefix + "BuildManifest.plist", 8 << 20), dict_type=UniqueKeys)
+        image_entry = prefix + filename(inner["FirmwareImageFile"])
+        image = member(image_entry, 256 << 20)
+    if (info["CFBundleIdentifier"] != f"com.apple.MobileAsset.UARP.{model}"
+            or type(asset["FormatVersion"]) is not int or asset["FormatVersion"] != 1
+            or asset["DeviceName"] != model or asset["Build"] != build
+            or manifest["ProductBuildVersion"] != build):
+        raise ValueError("unexpected model or build")
+    # The case's catalog version uses the SuperBinary encoding. The earbuds
+    # report their version here as an AACP string packed into words.
+    if model == "A3122":
+        version = struct.unpack(">4I", span(image, 12, 16))
+        declared = tuple(asset["FirmwareVersion" + field] for field in ("Major", "Minor", "Release", "Build"))
+        if any(type(word) is not int for word in declared) or version != declared:
+            raise ValueError("SuperBinary version differs from the verified build")
+    return image_entry, image, manifest
+
+
 def inspect(model, path):
     size, expected_hash = CATALOG[model]
     with path.open("rb") as stream:
         raw = stream.read(size + 1)
     if len(raw) != size or hashlib.sha256(raw).hexdigest() != expected_hash:
         raise ValueError(f"{model} archive does not match the catalog")
-    with zipfile.ZipFile(io.BytesIO(raw)) as archive:
-        manifest = plistlib.loads(archive.read(PREFIX + "BuildManifest.plist"))
-        image = archive.read(PREFIX + "firmware.uarp")
-    if manifest["ProductBuildVersion"] != "9B47":
-        raise ValueError("unexpected build")
+    image_entry, image, manifest = archive_image(raw, model, "9B47")
+    inventory, components = inspect_image(image)
+    identity, = manifest["BuildIdentities"]
+    return {"model": model, "image_entry": image_entry, "archive_sha256": expected_hash, **inventory}, identity, components
+
+
+def inspect_image(image):
     # The file includes bytes after the advertised SuperBinary. Payload ranges
     # refer to the advertised binary, independently of the trailing bytes.
     fmt, header_size, size = struct.unpack_from(">3I", image)
     if fmt != 3 or header_size != 44:
         raise ValueError("unexpected SuperBinary header")
-    image = span(image, 0, size)
+    image = span(memoryview(image), 0, size)
     table_at, table_size = struct.unpack_from(">II", image, 36)
     sections = {}
     ranges = []
@@ -126,17 +176,16 @@ def inspect(model, path):
             section["table_end"] = end
             section["entries"] = {name.decode("ascii"): {"offset": off, "bytes": n}
                                   for name, off, n, _ in struct.iter_unpack("<4sIII", payload[48:end])}
-            components = measurements(meta, entries)
+            components = measurements(bytes(meta), entries)
             section["measured_sha384"] = {name: v["Digest"].hex() for name, v in components.items()}
         sections[tag] = section
     if components is None or "FTAB" not in sections:
         raise ValueError("missing ROSE or FTAB")
-    identity, = manifest["BuildIdentities"]
-    return {"model": model, "archive_sha256": expected_hash, "version": list(struct.unpack_from(">4I", image, 12)),
-            "superbinary_bytes": size, "payload_count": len(ranges), "ranges": ranges, **sections}, identity, components
+    return {"version": list(struct.unpack_from(">4I", image, 12)), "superbinary_bytes": size,
+            "payload_count": len(ranges), "ranges": ranges, **sections}, components
 
 
-def im4m_sections(blob):
+def im4m_sections(blob, *, reply_template=False):
     """Return bounded, non-overlapping sections of a one-payload IM4M asset."""
     header = struct.unpack(">3I16x4I", span(blob, 0, 44))
     fmt, header_size, size, meta_at, meta_size, table_at, table_size = header
@@ -148,6 +197,14 @@ def im4m_sections(blob):
     if row[:2] != (40, b"IM4M"):
         raise ValueError("expected IM4M payload")
     payload_at, payload_size, data_at, data_size = row[-4:]
+    # The Rust reply builder can replace the ticket only in a v2/v3
+    # contiguous template. Inventory may still describe other bounded layouts.
+    end = payload_at + payload_size
+    if reply_template and not (
+            fmt in (2, 3) and table_at == 44 and (meta_at == 84 or (meta_size == 0 and meta_at == 0))
+            and payload_at == 84 + meta_size and (data_at == end or (data_size == 0 and data_at == 0))
+            and end + data_size == size):
+        raise ValueError("unsupported IM4M reply template")
     end = 0
     for start, n in sorted([(0, header_size), (table_at, table_size), (meta_at, meta_size),
                             (payload_at, payload_size), (data_at, data_size)]):
@@ -167,6 +224,8 @@ def request_metadata(metadata, components):
             fields[tag] = value
             continue
         row = unique(tlvs(value))
+        if row.keys() - range(0x88B29111, 0x88B29118):
+            raise ValueError("unsupported request measurement field")
         name = NAMES.get(row.get(0x88B29111))
         if name is None:
             raise ValueError("unrecognized ROSE component")
@@ -201,7 +260,7 @@ def request_inventory(blob, components):
 
 def im4m_device_parameters(blob, components, parent):
     """Decode the supported ROSE request profile from a previously received body."""
-    asset, payload, data_size = im4m_sections(blob)
+    asset, payload, data_size = im4m_sections(blob, reply_template=True)
     fields, matches, rows = request_metadata(payload, components)
     common, common_matches, _ = request_metadata(asset, components)
     if (not 0 <= parent <= 0xffff or common.get(0x88B29102) != parent.to_bytes(2, "big")
@@ -209,10 +268,13 @@ def im4m_device_parameters(blob, components, parent):
         raise ValueError("IM4M component, prefix or parent mismatch")
     if matches != dict.fromkeys(components, True):
         raise ValueError("IM4M measurements do not identify the selected stock components")
-    # The parent ID belongs to asset metadata; the challenge belongs to the payload.
-    # Never merge scopes or reinterpret an ECIDData blob, nonce hash, or response.
-    if (data_size or common_matches or set(common) != {0x88B29102} or 0x88B29102 in fields
-            or fields.keys() & {0x88B29125, 0x88B29126, 0x88B29130, 0x88B29135}):
+    # These three four-byte fields were present in the successful A3122
+    # exchange but were not parameters in the Rap request. A new field may
+    # affect signing semantics; keep it visible to inventory, not the signer.
+    observed_extra = {0x88B2910C, 0x88B2910E, 0x88B2910F}
+    supported = {0x88B29101, *range(0x88B29103, 0x88B2910C), 0x88B29118} | observed_extra
+    if (data_size or common_matches or set(common) != {0x88B29102} or fields.keys() - supported
+            or any(len(fields[key]) != 4 for key in fields.keys() & observed_extra)):
         raise ValueError("unsupported IM4M request profile")
     ecid = fields.get(0x88B29106, b"")
     raw_nonce = fields.get(0x88B29107, b"")
