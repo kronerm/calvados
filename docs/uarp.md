@@ -116,8 +116,11 @@ details). Only over AACP 0x4F, and only once the session has settled and
   If the relay drops before 0x0B, the outcome is unknown and the client does
   not retry Apply on a new session.
 - Before extraction, the host checks the full ZIP against the catalog's
-  SHA-256 when provided. It then checks the SuperBinary version, header,
-  ranges and `FTAB` digest (§4). Build labels can be shared by different
+  SHA-256 when provided. The asset's `FirmwareBundle` and the bundle's
+  `FirmwareImageFile` select the image. Without naming metadata, the host
+  uses the original `Firmware.acsw/firmware.uarp` layout. It validates complete
+  40-byte payload headers, ranges, SuperBinary version and the `FTAB` digest
+  (§4). Build labels can be shared by different
   products; only archives matching the catalog digest are reused.
 - Offer unanswered for 10 s: `NoAnswer` (another host holds the
   endpoint). No request for 60 s: rescind (`NotStarted`, `Stalled`; the

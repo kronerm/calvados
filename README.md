@@ -176,6 +176,8 @@ calvados firmware status|update|cancel
 
 When Apple has newer firmware, the panel and the notification say so and
 offer **Update**.
+Calvados reads the image named in Apple's ZIP and checks the earbud firmware
+table against its embedded SHA-256 digest before offering it.
 
 1. Put both buds in the case, plug it in, keep the lid open. Your other
    calvados devices can stay connected; turn off Bluetooth on any iPhone

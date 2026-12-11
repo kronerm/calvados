@@ -29,11 +29,9 @@ pub struct Package {
     version: ExactVersion,
     /// The header's binary length: what's offered and served.
     length: u32,
-    payloads: u16,
-    /// `FTAB`'s data.
-    ftab: Range<u32>,
-    /// Where `FTAB`'s payload header starts.
-    ftab_header: u32,
+    payloads: Vec<Payload>,
+    /// Index of the firmware table, whose position varies between images.
+    ftab_index: usize,
 }
 
 /// The bytes aren't: 16 MB.
@@ -42,8 +40,8 @@ impl fmt::Debug for Package {
         f.debug_struct("Package")
             .field("version", &self.version)
             .field("length", &self.length)
-            .field("payloads", &self.payloads)
-            .field("ftab", &self.ftab)
+            .field("payloads", &self.payloads.len())
+            .field("ftab", &self.ftab())
             .finish_non_exhaustive()
     }
 }
@@ -59,6 +57,7 @@ pub enum PackageError {
     Length(u32),
     /// A range past the binary length.
     Range(&'static str),
+    PayloadHeaderLength,
     MetadataTlv,
     NoFtab,
     NoDigest,
@@ -73,6 +72,7 @@ impl fmt::Display for PackageError {
             Self::HeaderLength(len) => write!(f, "header length {len:#x}, not 0x2c"),
             Self::Length(len) => write!(f, "binary length {len} past the file's end"),
             Self::Range(what) => write!(f, "{what} past the binary's end"),
+            Self::PayloadHeaderLength => f.write_str("incomplete or unsupported payload header"),
             Self::MetadataTlv => f.write_str("a metadata entry past its range"),
             Self::NoFtab => f.write_str("no FTAB payload"),
             Self::NoDigest => f.write_str("FTAB has no SHA-256"),
@@ -112,6 +112,7 @@ fn slice<'a>(bytes: &'a [u8], range: &Range<u32>) -> &'a [u8] {
 }
 
 /// One payload header.
+#[derive(Clone, Debug)]
 struct Payload {
     at: u32,
     tag: [u8; 4],
@@ -160,10 +161,18 @@ impl Package {
             ExactVersion::from_be_bytes(bytes[12..].first_chunk().ok_or(PackageError::TooShort)?);
         range(&bytes, 28, length, "metadata")?;
         let headers = range(&bytes, 36, length, "payload headers")?;
+        let table_len = headers.end - headers.start;
+        if !table_len.is_multiple_of(PAYLOAD_HEADER_LEN) {
+            return Err(PackageError::PayloadHeaderLength);
+        }
+        u16::try_from(table_len / PAYLOAD_HEADER_LEN)
+            .map_err(|_| PackageError::Range("payload count"))?;
         let payloads = (headers.start..headers.end)
             .step_by(PAYLOAD_HEADER_LEN as usize)
-            .take_while(|at| at + PAYLOAD_HEADER_LEN <= headers.end)
             .map(|at| {
+                if word(at)? != PAYLOAD_HEADER_LEN {
+                    return Err(PackageError::PayloadHeaderLength);
+                }
                 Ok(Payload {
                     at,
                     tag: bytes[at as usize + 4..at as usize + 8]
@@ -174,10 +183,11 @@ impl Package {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let ftab = payloads
+        let ftab_index = payloads
             .iter()
-            .find(|payload| payload.tag == FTAB)
+            .position(|payload| payload.tag == FTAB)
             .ok_or(PackageError::NoFtab)?;
+        let ftab = &payloads[ftab_index];
         let digest = tlvs(slice(&bytes, &ftab.metadata))?
             .into_iter()
             .find_map(|(kind, value)| (kind == DIGEST).then_some(value))
@@ -188,10 +198,8 @@ impl Package {
         Ok(Self {
             version,
             length,
-            payloads: u16::try_from(payloads.len())
-                .map_err(|_| PackageError::Range("payload count"))?,
-            ftab: ftab.data.clone(),
-            ftab_header: ftab.at,
+            payloads,
+            ftab_index,
             bytes,
         })
     }
@@ -244,7 +252,7 @@ impl Package {
         self.version.release += 1;
         let release = 12 + 8;
         self.bytes[release..release + 4].copy_from_slice(&self.version.release.to_be_bytes());
-        let last = self.ftab_header as usize + 8 + 12;
+        let last = self.payloads[self.ftab_index].at as usize + 8 + 12;
         let word = be32(&self.bytes, last as u32).expect("a checked payload header");
         self.bytes[last..last + 4].copy_from_slice(&word.wrapping_add(1).to_be_bytes());
         self
@@ -262,7 +270,7 @@ impl Package {
             asset,
             version: *self.bytes[12..].first_chunk().expect("a checked header"),
             length: self.length,
-            payloads: self.payloads,
+            payloads: self.payloads.len() as u16, // checked by parse
         }
     }
 
@@ -273,7 +281,7 @@ impl Package {
 
     /// Where `FTAB`'s data lies: the bulk of a transfer, and its progress.
     pub fn ftab(&self) -> Range<u32> {
-        self.ftab.clone()
+        self.payloads[self.ftab_index].data.clone()
     }
 
     /// Up to `length` bytes at `offset`, cut at the binary's end; `None`
@@ -439,7 +447,7 @@ pub(crate) mod tests {
             bumped.version(),
             "FTAB's digest still holds"
         );
-        let ftab_version = bumped.ftab_header as usize + 8;
+        let ftab_version = bumped.payloads[bumped.ftab_index].at as usize + 8;
         assert_eq!(
             be32(bumped.bytes(), ftab_version as u32 + 12),
             Some(6808),
@@ -502,6 +510,15 @@ pub(crate) mod tests {
         assert_eq!(
             parse(&set(0x2c + 0x28 + 4, u32::from_be_bytes(*b"STFC"))),
             Some(PackageError::NoFtab)
+        );
+        // A partial record after FTAB used to be silently dropped from the offer.
+        assert_eq!(
+            parse(&set(40, 2 * PAYLOAD_HEADER_LEN + 1)),
+            Some(PackageError::PayloadHeaderLength)
+        );
+        assert_eq!(
+            parse(&set(HEADER_LEN as usize, PAYLOAD_HEADER_LEN - 4)),
+            Some(PackageError::PayloadHeaderLength)
         );
         // FTAB's data one byte longer than the binary.
         let ftab_len_at = 0x2c + 0x28 + 36;

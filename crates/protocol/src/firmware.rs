@@ -186,7 +186,7 @@ pub struct Release {
     pub version: ExactVersion,
     /// E.g. `9A348`.
     pub build: String,
-    /// The asset's zip (`AssetData/Firmware.acsw/firmware.uarp` inside).
+    /// Download URL of the MobileAsset ZIP containing the firmware image.
     pub package: Option<String>,
     /// Apple catalog measurement of the complete ZIP, when supplied.
     pub archive_sha256: Option<[u8; 32]>,
