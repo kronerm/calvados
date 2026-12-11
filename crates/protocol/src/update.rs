@@ -422,8 +422,8 @@ impl Updater {
         })
     }
 
-    /// UARP may not be sent any more (the session dropped, the primary
-    /// changes): wait for it, a few times.
+    /// The session dropped or the primary changed. Retire a case relay hold;
+    /// ordinary updates can resume when UARP becomes available again.
     pub fn down(&mut self, now: Instant) -> Vec<Output> {
         if !self.status().is_active() {
             self.transport = Transport::Lost;
@@ -433,7 +433,9 @@ impl Updater {
         self.change(|updater| {
             updater.drops += 1;
             updater.transport = Transport::Lost;
-            match updater.drops > DROPS {
+            // A relay hold belongs to one primary. The case controller checks
+            // the next primary's identity before creating a new hold.
+            match updater.goal == Goal::HoldCaseRelay || updater.drops > DROPS {
                 true => updater.phase = Phase::Failed(Failure::Lost),
                 false => updater.deadline = now + INTERRUPTED_WAIT,
             }

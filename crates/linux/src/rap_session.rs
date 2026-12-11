@@ -414,7 +414,7 @@ impl std::fmt::Display for HoldWait {
                 f.write_str("waiting for the earbud model in AACP Device Information (0x1D)")
             }
             Self::Refused(Refusal::WrongModel) => {
-                f.write_str("the reported primary model is outside the tested A3063/A3064 pair")
+                f.write_str("the reported primary model is unsupported for the A3122 relay")
             }
             Self::Refused(reason) => std::fmt::Display::fmt(reason, f),
         }
@@ -425,6 +425,9 @@ pub(super) struct RapBridge {
     config: Arc<Config>,
     observer: Observer,
     primary: Option<Bud>,
+    // The engine keeps the last model for display across short reconnects.
+    // A hold needs a model reported on this link by the current primary.
+    primary_model_reported: bool,
     model: CaseModel,
     version_queried: bool,
     transfer: Option<Transfer>,
@@ -446,6 +449,7 @@ impl RapBridge {
             config,
             observer: Observer::default(),
             primary: None,
+            primary_model_reported: false,
             model: CaseModel::NotQueried,
             version_queried: false,
             transfer: None,
@@ -483,15 +487,14 @@ impl RapBridge {
         };
         let wait = if self.primary.is_none() {
             HoldWait::PrimaryRole
+        } else if !self.primary_model_reported {
+            HoldWait::DeviceInformation
         } else {
             match engine.start_case_relay_hold(package, now) {
                 Ok(effects) => {
                     self.hold_started = true;
-                    tracing::info!(target: "calvados::rap", "A3064 link hold offered; waiting for the primary's acknowledgement");
+                    tracing::info!(target: "calvados::rap", model = engine.state().firmware.model.as_deref(), "A3064 link hold offered; waiting for the primary's acknowledgement");
                     return effects;
-                }
-                Err(Refusal::WrongModel) if engine.state().firmware.model.is_none() => {
-                    HoldWait::DeviceInformation
                 }
                 Err(reason) => HoldWait::Refused(reason),
             }
@@ -655,6 +658,10 @@ impl RapBridge {
         mut next_outer_id: impl FnMut() -> Option<u16>,
     ) -> Vec<Vec<u8>> {
         match packet {
+            Packet::DeviceInformation(info) if info.model.is_some() => {
+                self.primary_model_reported = true;
+                Vec::new()
+            }
             Packet::PrimaryBud(role) => {
                 // The active bit also toggles while the same bud holds the
                 // role. The engine tracks the bud identity across that toggle.
@@ -663,6 +670,11 @@ impl RapBridge {
                     tracing::info!(target: "calvados::rap", previous = ?self.primary, current = ?primary, "selected primary identity changed");
                     self.stale_route = Some(StaleRoute::Primary);
                     self.end();
+                    // The initial model and role reports can arrive in either order.
+                    if self.primary.is_some() {
+                        self.primary_model_reported = false;
+                        self.hold_started = false;
+                    }
                     self.primary = primary;
                     self.last_hold_wait = None;
                     self.hold_acknowledged = false;

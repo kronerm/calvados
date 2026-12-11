@@ -1456,7 +1456,7 @@ impl Engine {
         }
         if !matches!(
             self.state.firmware.model.as_deref(),
-            Some("A3063" | "A3064")
+            Some("A3063" | "A3064" | "A3065")
         ) {
             return Err(Refusal::WrongModel);
         }
@@ -1725,10 +1725,10 @@ impl Engine {
             session.uarp.hold = Some(now + UARP_SETTLE);
         }
         self.with_updater(|updater| {
-            if !updater.is_up() {
+            if !updater.is_up() && updater.goal() != Goal::HoldCaseRelay {
                 return Vec::new();
             }
-            tracing::info!("the primary bud changes: the update waits");
+            tracing::info!("firmware update: primary bud changed");
             updater.down(now)
         })
     }
@@ -3450,12 +3450,30 @@ mod tests {
         }
 
         #[test]
+        fn case_relay_hold_requires_a_pro_3_earbud_model() {
+            let package = package();
+            for model in ["A3063", "A3064", "A3065"] {
+                let mut e = ready();
+                e.state.firmware.model = Some(model.into());
+                assert!(
+                    e.start_case_relay_hold(&package, later()).is_ok(),
+                    "{model}"
+                );
+            }
+            for model in [None, Some("A3048"), Some("A3122"), Some("A9999")] {
+                let mut e = ready();
+                e.state.firmware.model = model.map(str::to_owned);
+                assert_eq!(
+                    e.start_case_relay_hold(&package, later()),
+                    Err(Refusal::WrongModel),
+                    "{model:?}"
+                );
+            }
+        }
+
+        #[test]
         fn case_relay_hold_is_explicit_and_survives_the_case_version_reply() {
             let mut e = ready();
-            assert_eq!(
-                e.start_case_relay_hold(&package(), later()),
-                Err(Refusal::WrongModel)
-            );
             e.state.firmware.model = Some("A3064".into());
             let fx = e.start_case_relay_hold(&package(), later()).unwrap();
             assert_eq!(kinds(&fx), [0x00, 0x01, 0x05]);

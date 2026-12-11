@@ -6,7 +6,8 @@ use std::os::unix::net::UnixDatagram;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use protocol::aacp::{Packet, device_status, frame::data_frame};
+use protocol::aacp::{Bud, Packet, PrimaryBud, device_status, frame::data_frame};
+use protocol::engine::{Effect, Engine};
 use protocol::protocol::parse_datagram;
 use protocol::uarp::case_transfer::Phase;
 use protocol::uarp::{self, CASE, Message, Received};
@@ -40,6 +41,21 @@ impl VirtualCase {
             host_id: 10,
             case_id: 10,
         }
+    }
+
+    fn handle_packets(
+        &mut self,
+        engine: &mut Engine,
+        packets: Vec<Packet>,
+        at: Instant,
+    ) -> Vec<Effect> {
+        crate::handle_packets(
+            engine,
+            Some(&mut self.bridge),
+            &mut Default::default(),
+            packets,
+            at,
+        )
     }
 
     fn receive_case(&mut self, frame: &[u8]) -> Vec<Vec<u8>> {
@@ -789,19 +805,45 @@ fn controller_config() -> std::sync::Arc<super::Config> {
     )
 }
 
+fn bud_information(model: Option<&str>) -> Packet {
+    Packet::DeviceInformation(protocol::aacp::device_information::DeviceInformation {
+        name: None,
+        model: model.map(str::to_owned),
+        firmware: Some("91.123.4".into()),
+    })
+}
+
+fn primary_bud(bud: Bud) -> Packet {
+    Packet::PrimaryBud(PrimaryBud {
+        bud,
+        active: false,
+        peer: true,
+    })
+}
+
+fn bud_offer(effects: &[Effect]) -> Option<&[u8]> {
+    effects.iter().find_map(|effect| {
+        let Effect::Send(frame) = effect else {
+            return None;
+        };
+        let message = crate::rose_trace::sent_uarp(frame)?;
+        message.starts_with(&5u16.to_be_bytes()).then_some(message)
+    })
+}
+
 /// Replay the open case's startup burst, with a new bridge for this connection.
 fn attach_controller(
     config: &std::sync::Arc<super::Config>,
-    engine: &mut protocol::engine::Engine,
+    engine: &mut Engine,
     at: Instant,
+    model: Option<&str>,
 ) -> VirtualCase {
     use protocol::aacp::{
-        BatteryComponent, BatteryInfo, Bud, ChargingStatus, EarDetection, EarStatus,
-        HandshakeStatus, PrimaryBud, device_information::DeviceInformation,
+        BatteryComponent, BatteryInfo, ChargingStatus, EarDetection, EarStatus, HandshakeStatus,
     };
     let mut harness = VirtualCase::new(RapBridge::new(std::sync::Arc::clone(config)));
     engine.connected(protocol::MacAddress::new(config.peer.0), at);
-    let packets = vec![
+    let mut packets = vec![
         Packet::HandshakeAck(HandshakeStatus::Accepted),
         Packet::ConnectedDevices(vec![engine.local_mac().unwrap()]),
         Packet::EarDetection(EarDetection {
@@ -822,29 +864,74 @@ fn attach_controller(
             })
             .collect(),
         ),
-        Packet::PrimaryBud(PrimaryBud {
-            bud: Bud::Left,
-            active: false,
-            peer: true,
-        }),
-        Packet::DeviceInformation(DeviceInformation {
-            name: None,
-            model: Some("A3064".into()),
-            firmware: Some("91.123.4".into()),
-        }),
     ];
-    crate::handle_packets(
-        engine,
-        Some(&mut harness.bridge),
-        &mut Default::default(),
-        packets,
-        at,
-    );
+    if model.is_some() {
+        packets.push(bud_information(model));
+    }
+    packets.push(primary_bud(Bud::Left));
+    harness.handle_packets(engine, packets, at);
     harness
 }
 
-fn controller_engine() -> protocol::engine::Engine {
-    protocol::engine::Engine::new(Some(protocol::MacAddress::new([3; 6])), Default::default())
+fn controller_engine() -> Engine {
+    Engine::new(Some(protocol::MacAddress::new([3; 6])), Default::default())
+}
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_waits_for_the_reconnected_primary_to_report_its_model() {
+    let config = controller_config();
+    for fresh_model in ["A3065", "A3048"] {
+        let mut engine = controller_engine();
+        let at = Instant::now();
+        let first = attach_controller(&config, &mut engine, at, Some("A3065"));
+        assert!(first.bridge.hold_started);
+        engine.disconnected(at);
+        engine.cancel_update();
+
+        let back_at = at + Duration::from_secs(5);
+        let mut back = attach_controller(&config, &mut engine, back_at, None);
+        assert_eq!(engine.state().firmware.model.as_deref(), Some("A3065"));
+        let settled = back_at + Duration::from_secs(30);
+        assert!(bud_offer(&engine.tick(settled)).is_none());
+        for model in [None, Some(fresh_model)] {
+            let effects = back.handle_packets(&mut engine, vec![bud_information(model)], settled);
+            assert_eq!(
+                bud_offer(&effects).is_some(),
+                model == Some("A3065"),
+                "{model:?}"
+            );
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_waits_for_the_new_primary_after_a_role_switch() {
+    let config = controller_config();
+    for offer_sent in [false, true] {
+        let mut engine = controller_engine();
+        let at = Instant::now();
+        let mut harness = attach_controller(&config, &mut engine, at, Some("A3065"));
+        assert!(harness.bridge.hold_started);
+        let switch = if offer_sent {
+            let settled = at + Duration::from_secs(30);
+            assert!(bud_offer(&engine.tick(settled)).is_some());
+            settled
+        } else {
+            at
+        };
+        let effects = harness.handle_packets(&mut engine, vec![primary_bud(Bud::Right)], switch);
+        assert!(bud_offer(&effects).is_none());
+        assert_eq!(engine.state().firmware.model.as_deref(), Some("A3065"));
+        assert!(!harness.bridge.hold_started);
+
+        let settled = switch + Duration::from_secs(30);
+        assert!(bud_offer(&engine.tick(settled)).is_none());
+        let effects =
+            harness.handle_packets(&mut engine, vec![bud_information(Some("A3065"))], settled);
+        assert!(bud_offer(&effects).is_some());
+    }
 }
 
 #[test]
@@ -854,7 +941,7 @@ fn case_controller_cancel_disarms_live_and_disconnected_sessions() {
         let config = controller_config();
         let mut engine = controller_engine();
         let at = Instant::now();
-        let mut harness = attach_controller(&config, &mut engine, at);
+        let mut harness = attach_controller(&config, &mut engine, at, Some("A3064"));
         assert!(harness.bridge.hold_started);
         assert!(harness.bridge.case.is_none());
         if cancel_live {
@@ -865,7 +952,12 @@ fn case_controller_cancel_disarms_live_and_disconnected_sessions() {
         if !cancel_live {
             crate::cancel_update(&mut engine, Some(&config), None, at);
         }
-        let mut back = attach_controller(&config, &mut engine, at + Duration::from_secs(30));
+        let mut back = attach_controller(
+            &config,
+            &mut engine,
+            at + Duration::from_secs(30),
+            Some("A3064"),
+        );
         assert!(
             !back.bridge.hold_started,
             "cancelled invocation must not offer again"
@@ -939,17 +1031,22 @@ fn ready_to_stage(harness: &mut VirtualCase) {
 #[test]
 #[ignore = "requires both pinned stock archives"]
 fn case_controller_batch_sends_staged_replies_only_on_the_original_route() {
-    use protocol::engine::Effect;
     let config = controller_config();
-    for remove in [false, true] {
+    for (model, remove) in [
+        ("A3064", false),
+        ("A3064", true),
+        ("A3065", false),
+        ("A3065", true),
+    ] {
         config
             .attempted
             .store(false, std::sync::atomic::Ordering::Release);
         let mut engine = controller_engine();
         let at = Instant::now();
-        let mut harness = attach_controller(&config, &mut engine, at);
+        let mut harness = attach_controller(&config, &mut engine, at, Some(model));
         let settled = at + Duration::from_secs(30);
-        engine.tick(settled);
+        let effects = engine.tick(settled);
+        let offer = bud_offer(&effects).expect("expected the primary earbud hold offer");
         let ftab = config.buds.as_ref().unwrap().ftab();
         let cap = ftab.start + (ftab.end - ftab.start) / 100 * 10;
         let request = [
@@ -958,17 +1055,16 @@ fn case_controller_batch_sends_staged_replies_only_on_the_original_route() {
             &4u16.to_be_bytes(),
         ]
         .concat();
-        crate::handle_packets(
+        harness.handle_packets(
             &mut engine,
-            Some(&mut harness.bridge),
-            &mut Default::default(),
             vec![
-                Packet::Uarp(message(13, 30, &[0, 0, 0, 0, 0, 1, 0, 1])),
+                Packet::Uarp(message(13, 30, &offer[6..])),
                 Packet::Uarp(message(6, 31, &request)),
             ],
             settled,
         );
         assert!(engine.case_relay_hold_ready());
+        assert!(harness.bridge.hold_acknowledged, "{model}");
         ready_to_stage(&mut harness);
         let staged = Message::Relay {
             downstream: CASE,
@@ -979,13 +1075,7 @@ fn case_controller_batch_sends_staged_replies_only_on_the_original_route() {
         if remove {
             datagram.extend(uarp::frame(&message(0x19, 203, &CASE.to_be_bytes())));
         }
-        let effects = crate::handle_packets(
-            &mut engine,
-            Some(&mut harness.bridge),
-            &mut Default::default(),
-            parse_datagram(&datagram),
-            settled,
-        );
+        let effects = harness.handle_packets(&mut engine, parse_datagram(&datagram), settled);
         let sent: Vec<_> = effects
             .iter()
             .filter_map(|effect| {

@@ -237,9 +237,18 @@ the Bluetooth link open across lid closure. Calvados never stages this
 temporary offer and retires it after about 30 minutes. Start with both
 earbuds seated, USB-C power connected and the lid open. When Calvados
 reports that the earbud hold is ready, close the lid.
-During startup, the daemon reports changes in the reason for waiting,
-including an unknown primary role, a missing earbud model, or a reported
-model outside the A3063/A3064 pair.
+The daemon waits for both the primary role and a model from AACP Device
+Information (`0x1D`) on the current connection. The two reports may arrive
+in either order. The supported primary models are A3063, A3064 and A3065.
+If the role switches to the other bud, its model must be reported before a
+new hold can start. The log gives the reason when the daemon is waiting.
+
+A3065 uses the [same earbud image as A3064](uarp.md#airpods-pro-3-on-linux), so it can be offered
+the same bounded hold. The A3065 path has been exercised offline with a
+simulated primary and case and the original Apple 9B47 archives. Keeping
+Bluetooth connected across a physical lid closure and installing the
+update through an A3065 primary still need a hardware test.
+
 When endpoint 1 appears and is identified, the host offers the unmodified
 Apple A3122 9B47 archive through the primary earbud. It serves requested
 stock case bytes, including all of ROSE. If the case offers an IM4M challenge,

@@ -219,11 +219,15 @@ case's version, plug it into a computer: `lsusb -v -d 05ac:139e | grep
 bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 (7.1 to 8.1).
 
-**AirPods Pro 3 charging case (A3122).** The separate case update command
-requires a primary that reports A3063 or A3064 to open the relay.
-With the earbuds on 9B47, the
-case reported 8B34 through the primary when the lid closed. Its separate
-Apple archive includes a ROSE payload requiring a case-specific Rap ticket.
+**AirPods Pro 3 charging case (A3122).** The separate Linux case updater
+accepts a primary reporting A3063, A3064 or A3065. The A3065 relay has been
+tested only in software with the original 9B47 archives. If the daemon is
+waiting for AACP Device Information (`0x1D`), keep the lid open until it
+identifies the primary and reports that the hold is ready.
+
+In the hardware run, with the earbuds on 9B47, the case reported 8B34
+through the primary when the lid closed. The case archive includes a ROSE
+payload requiring a case-specific Rap ticket.
 `calvados firmware check-case-9b47 ZIP` verifies that archive offline and
 reports the requirement. `calvados daemon-rap PAIRED_BT_ADDRESS ZIP` remains a
 diagnostic that does not start a transfer.
