@@ -3,6 +3,7 @@
 //! See AGENTS.md for the model.
 
 mod bluez;
+mod case_runtime;
 mod cli;
 mod dbus;
 mod firmware;
@@ -97,9 +98,28 @@ impl Daemon {
     }
 }
 
+fn main() -> anyhow::Result<()> {
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    let check_runtime = args == ["firmware", "check-case-runtime"];
+    if check_runtime
+        || matches!(
+            args.first().map(String::as_str),
+            Some("daemon-rap" | "daemon-case-9b47")
+        )
+    {
+        case_runtime::unprivileged()?;
+        rap_session::check_runtime()?;
+        if check_runtime {
+            println!("Case signing runtime verified");
+            return Ok(());
+        }
+    }
+    run_command(&args)
+}
+
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    match std::env::args().skip(1).collect::<Vec<_>>()[..] {
+async fn run_command(args: &[String]) -> anyhow::Result<()> {
+    match *args {
         [] => daemon(None).await,
         [ref cmd, ref peer, ref archive] if cmd == "daemon-rap" => {
             let config = rap_session::Config::new(peer.parse()?, std::path::Path::new(archive))?;
@@ -297,6 +317,10 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
     let mut aacp = Aacp::attach(daemon, Duration::ZERO);
     let mut playback = daemon.media.as_ref().map(mpris::Media::playback);
     let mut catalog = firmware::Catalog::new();
+    // Keep an absolute tick across select iterations so incoming packets
+    // cannot postpone a ready signing reply or an expired transfer.
+    let mut signer_poll = tokio::time::interval(Duration::from_millis(250));
+    signer_poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let model = engine.state().firmware.model.as_deref();
         if daemon.rap.is_none()
@@ -320,70 +344,26 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                     tracing::debug!(target: "calvados::rose", "session started");
                     let effects = engine.connected(pods, Instant::now());
                     if aacp.session().is_some_and(|s| s.rap.is_some()) {
-                        // Keep the discovery sequence that advanced the live
-                        // A3122 to ROSE. The active path identifies by tag 5;
-                        // the later model reply is informational there.
+                        // Ask for both the running version and the model on
+                        // the selected downstream connection.
                         engine.set_case_model_query(true);
                         tracing::info!(target:"calvados::rap", "selected paired primary connected");
                     }
                     effects
                 },
-                Ok(Arrived::Packets(packets)) => {
-                    let now = Instant::now();
-                    let mut effects = Vec::new();
-                    for packet in packets {
-                        tracing::debug!(?packet, "rx");
-                        observer.received(&packet);
-                        if let Some(bridge) = aacp.session_mut().and_then(|s| s.rap.as_mut()) {
-                            effects.extend(
-                                bridge.receive(&packet, || engine.next_case_message_id(now))
-                                    .into_iter().map(Effect::Send)
-                            );
-                        }
-                        effects.extend(engine.handle(packet, now));
-                        if let Some(bridge) = aacp.session_mut().and_then(|s| s.rap.as_mut()) {
-                            effects.extend(bridge.maybe_start_hold(&mut engine, now));
-                            bridge.note_hold_status(engine.case_relay_hold_ready());
-                            if let Some(outcome) = bridge.take_terminal() {
-                                match outcome {
-                                    rap_session::Completion::Apply(reply) if reply.outcome() == ApplyOutcome::Applied => tracing::info!(
-                                        target: "calvados::rap", status = reply.status, flags = reply.flags,
-                                        "A3122 reports staged assets applied; verify the active version after restart"
-                                    ),
-                                    rap_session::Completion::Apply(reply) if reply.outcome() == ApplyOutcome::NeedsRestart => tracing::info!(
-                                        target: "calvados::rap", status = reply.status, flags = reply.flags,
-                                        "A3122 needs a restart to apply staged assets; verify the active version afterward"
-                                    ),
-                                    rap_session::Completion::Apply(reply) => tracing::warn!(
-                                        target: "calvados::rap", status = reply.status, flags = reply.flags,
-                                        "A3122 did not confirm staged assets applied; inspect status and flags"
-                                    ),
-                                    rap_session::Completion::ApplyUnconfirmed => tracing::warn!(
-                                        target: "calvados::rap", "A3122 Apply outcome unknown; verify running version before retry"
-                                    ),
-                                    rap_session::Completion::NoUpgrade(running) => tracing::info!(
-                                        target: "calvados::rap", %running,
-                                        "A3122 running version is already 9B47 or newer; no firmware offered"
-                                    ),
-                                    rap_session::Completion::Transfer(phase) => tracing::info!(
-                                        target: "calvados::rap", ?phase, "A3122 transfer ended without confirmed Apply response"
-                                    ),
-                                }
-                                // Release the separate bud hold only after the
-                                // terminal frame has entered the send queue.
-                                effects.extend(engine.cancel_update());
-                            }
-                        }
-                    }
-                    effects
-                }
+                Ok(Arrived::Packets(packets)) => handle_packets(
+                    &mut engine, aacp.session_mut().and_then(|s| s.rap.as_mut()),
+                    &mut observer, packets, Instant::now(),
+                ),
                 Err(e) => {
                     aacp.down(daemon, &mut engine, &e);
                     Vec::new()
                 }
             },
-            () = tokio::time::sleep(Duration::from_millis(250)), if signing => {
+            _ = signer_poll.tick(), if signing => {
                 if let Some(bridge) = aacp.session_mut().and_then(|s| s.rap.as_mut()) {
+                    // The earbud hold can expire on an engine tick between packets.
+                    bridge.note_hold_status(engine.case_relay_hold_ready());
                     let (result, frames) = bridge.poll(|| engine.next_case_message_id(Instant::now()));
                     if let Some(result) = result { match result {
                         rap_session::Outcome::TssResponse => tracing::info!(
@@ -454,18 +434,10 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                     let _ = reply.send(answer);
                     effects
                 }
-                Input::CancelUpdate => {
-                    let mut effects = Vec::new();
-                    if let Some(bridge) = aacp.session_mut().and_then(|s| s.rap.as_mut()) {
-                        effects.extend(
-                            bridge.abort(|| engine.next_case_message_id(Instant::now()))
-                                .into_iter().map(Effect::Send)
-                        );
-                        bridge.take_terminal();
-                    }
-                    effects.extend(engine.cancel_update());
-                    effects
-                }
+                Input::CancelUpdate => cancel_update(
+                    &mut engine, daemon.rap.as_deref(), aacp.session_mut().and_then(|s| s.rap.as_mut()),
+                    Instant::now(),
+                ),
                 Input::Pod(setting, raw) => engine.set_pod(setting, raw),
                 Input::Rename(name) => engine.rename(&name),
                 Input::Package(download_id, package) => engine.package(download_id, package, Instant::now()),
@@ -509,6 +481,93 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
             }
         }
     }
+}
+
+/// Handle one complete read before sending any reply to the selected primary.
+fn handle_packets(
+    engine: &mut Engine,
+    mut bridge: Option<&mut rap_session::RapBridge>,
+    observer: &mut rose_trace::Observer,
+    packets: Vec<Packet>,
+    now: Instant,
+) -> Vec<Effect> {
+    let mut effects = Vec::new();
+    for packet in packets {
+        tracing::debug!(?packet, "rx");
+        observer.received(&packet);
+        if let Some(bridge) = bridge.as_deref_mut() {
+            let frames = bridge.receive(&packet, || engine.next_case_message_id(now));
+            bridge.discard_stale(&mut effects);
+            effects.extend(frames.into_iter().map(Effect::Send));
+        }
+        effects.extend(engine.handle(packet, now));
+        if let Some(bridge) = bridge.as_deref_mut() {
+            effects.extend(bridge.maybe_start_hold(engine, now));
+            bridge.note_hold_status(engine.case_relay_hold_ready());
+            bridge.discard_stale(&mut effects);
+            if let Some(outcome) = bridge.take_terminal() {
+                match outcome {
+                    rap_session::Completion::Apply(reply)
+                        if reply.outcome() == ApplyOutcome::Applied =>
+                    {
+                        tracing::info!(
+                            target: "calvados::rap", status = reply.status, flags = reply.flags,
+                            "A3122 reports staged assets applied; verify the active version after restart"
+                        )
+                    }
+                    rap_session::Completion::Apply(reply)
+                        if reply.outcome() == ApplyOutcome::NeedsRestart =>
+                    {
+                        tracing::info!(
+                            target: "calvados::rap", status = reply.status, flags = reply.flags,
+                            "A3122 needs a restart to apply staged assets; verify the active version afterward"
+                        )
+                    }
+                    rap_session::Completion::Apply(reply) => tracing::warn!(
+                        target: "calvados::rap", status = reply.status, flags = reply.flags,
+                        "A3122 did not confirm staged assets applied; inspect status and flags"
+                    ),
+                    rap_session::Completion::ApplyUnconfirmed => tracing::warn!(
+                        target: "calvados::rap", "A3122 Apply outcome unknown; verify running version before retry"
+                    ),
+                    rap_session::Completion::NoUpgrade(running) => tracing::info!(
+                        target: "calvados::rap", %running,
+                        "A3122 running version is already 9B47 or newer; no firmware offered"
+                    ),
+                    rap_session::Completion::Transfer(phase) => tracing::info!(
+                        target: "calvados::rap", ?phase, "A3122 transfer ended without confirmed Apply response"
+                    ),
+                }
+                // Release the separate bud hold only after the
+                // terminal frame has entered the send queue.
+                effects.extend(engine.cancel_update());
+            }
+        }
+    }
+    effects
+}
+
+fn cancel_update(
+    engine: &mut Engine,
+    config: Option<&rap_session::Config>,
+    bridge: Option<&mut rap_session::RapBridge>,
+    now: Instant,
+) -> Vec<Effect> {
+    if let Some(config) = config {
+        config.cancel_update();
+    }
+    let mut effects = Vec::new();
+    if let Some(bridge) = bridge {
+        effects.extend(
+            bridge
+                .abort(|| engine.next_case_message_id(now))
+                .into_iter()
+                .map(Effect::Send),
+        );
+        bridge.take_terminal();
+    }
+    effects.extend(engine.cancel_update());
+    effects
 }
 
 /// Never, without a deadline.

@@ -23,6 +23,7 @@ const FTAB: [u8; 4] = *b"FTAB";
 const DIGEST: u32 = 0xCCD2_8107;
 
 /// A checked SuperBinary, ready to offer.
+#[derive(Clone)]
 pub struct Package {
     bytes: Vec<u8>,
     version: ExactVersion,

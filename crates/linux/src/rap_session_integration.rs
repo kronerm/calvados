@@ -147,49 +147,7 @@ fn data_response(harness: &mut VirtualCase, asset: u16, offset: u32, length: u16
     assert_eq!(&fields[12..], expected);
 }
 
-fn identify_case(harness: &mut VirtualCase) -> Vec<Vec<u8>> {
-    let primary = data_frame(device_status::PRIMARY_BUD_OPCODE, &[1, 0, 1, 1]);
-    assert!(harness.receive_case(&primary).is_empty());
-    // The virtual primary has accepted the separate, capped A3064 hold.
-    harness.bridge.note_hold_status(true);
-    let version_query = message(3, 3, &5u32.to_be_bytes());
-    harness.send_host(&uarp::frame(
-        &Message::Relay {
-            downstream: CASE,
-            message: &version_query,
-        }
-        .encode(3),
-    ));
-    let query = message(3, 4, &2u32.to_be_bytes());
-    harness.send_host(&uarp::frame(
-        &Message::Relay {
-            downstream: CASE,
-            message: &query,
-        }
-        .encode(4),
-    ));
-    let model = [
-        &0u16.to_be_bytes()[..],
-        &2u32.to_be_bytes(),
-        &5u32.to_be_bytes(),
-        b"A3122",
-    ]
-    .concat();
-    assert!(harness.case_message(4, &model).is_empty());
-    let version = [
-        &0u16.to_be_bytes()[..],
-        &5u32.to_be_bytes(),
-        &16u32.to_be_bytes(),
-        &8u32.to_be_bytes(),
-        &1u32.to_be_bytes(),
-        &34u32.to_be_bytes(),
-        &0u32.to_be_bytes(),
-    ]
-    .concat();
-    harness.case_message(4, &version)
-}
-
-fn identify_case_by_running_version(harness: &mut VirtualCase, running: [u32; 4]) -> Vec<Vec<u8>> {
+fn query_case(harness: &mut VirtualCase) {
     let primary = data_frame(device_status::PRIMARY_BUD_OPCODE, &[1, 0, 1, 1]);
     assert!(harness.receive_case(&primary).is_empty());
     harness.bridge.note_hold_status(true);
@@ -212,6 +170,20 @@ fn identify_case_by_running_version(harness: &mut VirtualCase, running: [u32; 4]
     ));
     // The case can answer Sync after both information requests have gone out.
     assert!(harness.case_message(0, &[]).is_empty());
+}
+
+fn model_reply(harness: &mut VirtualCase, status: u16, name: &[u8]) -> Vec<Vec<u8>> {
+    let fields = [
+        &status.to_be_bytes()[..],
+        &2u32.to_be_bytes(),
+        &(name.len() as u32).to_be_bytes(),
+        name,
+    ]
+    .concat();
+    harness.case_message(4, &fields)
+}
+
+fn running_reply(harness: &mut VirtualCase, running: [u32; 4]) -> Vec<Vec<u8>> {
     let words = running.map(u32::to_be_bytes);
     let version = [
         &0u16.to_be_bytes()[..],
@@ -221,6 +193,17 @@ fn identify_case_by_running_version(harness: &mut VirtualCase, running: [u32; 4]
     ]
     .concat();
     harness.case_message(4, &version)
+}
+fn identify_case(harness: &mut VirtualCase) -> Vec<Vec<u8>> {
+    query_case(harness);
+    assert!(model_reply(harness, 0, b"A3122").is_empty());
+    running_reply(harness, [8, 1, 34, 0])
+}
+
+fn identify_case_by_running_version(harness: &mut VirtualCase, running: [u32; 4]) -> Vec<Vec<u8>> {
+    query_case(harness);
+    assert!(running_reply(harness, running).is_empty());
+    model_reply(harness, 1, b"")
 }
 
 #[tokio::test]
@@ -362,19 +345,6 @@ async fn daemon_case_update_over_loopback() {
     assert_eq!(word16(&offered[6 + 6..6 + 8]), 7);
     assert_eq!(&offered[6..], &package.offer(7).encode(1)[6..]);
 
-    // The version answer triggered the stock offer while the model query was
-    // still pending. A late status-zero, 21-byte inner reply must not revoke
-    // that offer, even if its string is not `A3122`.
-    let late_model = [
-        &0u16.to_be_bytes()[..],
-        &2u32.to_be_bytes(),
-        &5u32.to_be_bytes(),
-        b"OTHER",
-    ]
-    .concat();
-    assert_eq!(late_model.len() + 6, 21);
-    assert!(harness.case_message(4, &late_model).is_empty());
-    assert!(harness.bridge.case.is_some());
     assert!(harness.case_message(13, &offered[6..]).is_empty());
 
     // Use real bytes and offsets from the pinned stock archive. The first
@@ -588,11 +558,14 @@ async fn daemon_case_update_over_loopback() {
 #[ignore = "run with tools/firmware/rose/run-offline.sh and the pinned Apple case ZIP"]
 async fn daemon_case_abort_over_loopback() {
     let dir = test_path("CALVADOS_RAP_TEST_DIR");
-    let mut harness = VirtualCase::new(RapBridge::for_update_test(
-        test_path("A3122_9B47_ZIP"),
-        dir.join("lib/calvados/rap/loopback_worker.py"),
-        test_path("CALVADOS_RAP_TEST_BUILDER"),
-    ));
+    let make = || {
+        VirtualCase::new(RapBridge::for_update_test(
+            test_path("A3122_9B47_ZIP"),
+            dir.join("lib/calvados/rap/loopback_worker.py"),
+            test_path("CALVADOS_RAP_TEST_BUILDER"),
+        ))
+    };
+    let mut harness = make();
     let offers = identify_case(&mut harness);
     let [offer] = offers.as_slice() else {
         panic!("missing stock case offer")
@@ -601,6 +574,29 @@ async fn daemon_case_abort_over_loopback() {
     let offered = inner(offer);
     let descriptor = &offered[6..];
     assert!(harness.case_message(13, descriptor).is_empty());
+
+    // Duplicate echoes, unserved requests and keepalive replies cannot
+    // prolong a stalled transfer. A successful new range can.
+    let near = Instant::now() + Duration::from_secs(3);
+    harness.bridge.transfer.as_mut().unwrap().deadline = near;
+    assert!(harness.case_message(13, descriptor).is_empty());
+    for _ in 0..3 {
+        assert!(running_reply(&mut harness, [8, 1, 34, 0]).is_empty());
+    }
+    let request = [
+        &7u16.to_be_bytes()[..],
+        &0u32.to_be_bytes(),
+        &4u16.to_be_bytes(),
+    ]
+    .concat();
+    let replies = harness.case_message(6, &request);
+    assert_eq!(harness.bridge.transfer.as_ref().unwrap().deadline, near);
+    harness.send_host(&replies[0]);
+    let extended = harness.bridge.transfer.as_ref().unwrap().deadline;
+    assert!(extended > near);
+    let replies = harness.case_message(6, &request);
+    harness.send_host(&replies[0]);
+    assert_eq!(harness.bridge.transfer.as_ref().unwrap().deadline, extended);
 
     // The daemon must send the case parent Rescind on this link before the
     // caller cancels its separate earbud hold. The virtual link preserves the
@@ -628,6 +624,16 @@ async fn daemon_case_abort_over_loopback() {
             )
             .is_empty()
     );
+    // A status reply arriving at the deadline cannot revive the transfer.
+    let mut expired = make();
+    let offers = identify_case(&mut expired);
+    expired.send_host(&offers[0]);
+    expired.bridge.transfer.as_mut().unwrap().deadline = Instant::now();
+    assert!(running_reply(&mut expired, [8, 1, 34, 0]).is_empty());
+    let (outcome, frames) = expired.poll();
+    assert_eq!(outcome, Some(Outcome::Refused));
+    assert_eq!(word16(&inner(&frames[0])[..2]), 0x0c);
+    assert!(!expired.bridge.active());
 }
 
 #[test]
@@ -641,6 +647,54 @@ fn case_offer_requires_an_older_running_version_on_this_relay() {
             PathBuf::new(),
         ))
     };
+
+    for version_first in [false, true] {
+        for (status, name, eligible) in [
+            (0, b"A3122\0".as_slice(), true),
+            (0, b"AirPods Pro", true),
+            (1, b"", true),
+            (0, b"OTHER", false),
+            (0, b"A2968", false),
+            (0, b"A3122\0garbage", false),
+        ] {
+            let mut harness = make();
+            query_case(&mut harness);
+            let frames = if version_first {
+                assert!(running_reply(&mut harness, [8, 1, 34, 0]).is_empty());
+                model_reply(&mut harness, status, name)
+            } else {
+                assert!(model_reply(&mut harness, status, name).is_empty());
+                running_reply(&mut harness, [8, 1, 34, 0])
+            };
+            assert_eq!(
+                frames.len(),
+                usize::from(eligible),
+                "model {name:?}, version_first={version_first}"
+            );
+            assert!(harness.poll().1.is_empty());
+        }
+    }
+    let mut silent = make();
+    query_case(&mut silent);
+    assert!(running_reply(&mut silent, [8, 1, 34, 0]).is_empty());
+    assert!(silent.bridge.active());
+    assert!(silent.poll().1.is_empty());
+    // Advance the query deadline without sending another accessory packet.
+    silent.bridge.model = super::CaseModel::Pending(Instant::now());
+    assert_eq!(silent.poll().1.len(), 1);
+    // A conflicting late reply still stops any further firmware data.
+    assert!(model_reply(&mut silent, 0, b"A2968").is_empty());
+    let (outcome, frames) = silent.poll();
+    assert_eq!(outcome, Some(Outcome::Refused));
+    assert_eq!(word16(&inner(&frames[0])[..2]), 0x0c);
+    assert!(!silent.bridge.active());
+
+    let mut clarified = make();
+    query_case(&mut clarified);
+    assert!(model_reply(&mut clarified, 0, b"AirPods Pro").is_empty());
+    assert!(model_reply(&mut clarified, 0, b"A2968").is_empty());
+    assert!(running_reply(&mut clarified, [8, 1, 34, 0]).is_empty());
+    assert!(!clarified.bridge.active());
 
     let mut current = make();
     assert!(identify_case_by_running_version(&mut current, [9, 1, 47, 0]).is_empty());
@@ -698,4 +752,237 @@ fn losing_the_case_endpoint_while_apply_is_pending_is_not_success() {
         harness.bridge.take_terminal(),
         Some(Completion::ApplyUnconfirmed)
     );
+}
+
+fn controller_config() -> std::sync::Arc<super::Config> {
+    std::sync::Arc::new(
+        super::Config::new_case_update(
+            bluer::Address([2; 6]),
+            &test_path("A3122_9B47_ZIP"),
+            &test_path("A3064_9B47_ZIP"),
+        )
+        .unwrap(),
+    )
+}
+
+/// Replay the open case's startup burst, with a new bridge for this connection.
+fn attach_controller(
+    config: &std::sync::Arc<super::Config>,
+    engine: &mut protocol::engine::Engine,
+    at: Instant,
+) -> VirtualCase {
+    use protocol::aacp::{
+        BatteryComponent, BatteryInfo, Bud, ChargingStatus, EarDetection, EarStatus,
+        HandshakeStatus, PrimaryBud, device_information::DeviceInformation,
+    };
+    let mut harness = VirtualCase::new(RapBridge::new(std::sync::Arc::clone(config)));
+    engine.connected(protocol::MacAddress::new(config.peer.0), at);
+    let packets = vec![
+        Packet::HandshakeAck(HandshakeStatus::Accepted),
+        Packet::ConnectedDevices(vec![engine.local_mac().unwrap()]),
+        Packet::EarDetection(EarDetection {
+            primary: EarStatus::InCase,
+            secondary: EarStatus::InCase,
+        }),
+        Packet::Battery(
+            [
+                BatteryComponent::Left,
+                BatteryComponent::Right,
+                BatteryComponent::Case,
+            ]
+            .into_iter()
+            .map(|component| BatteryInfo {
+                component,
+                level: 40,
+                status: Some(ChargingStatus::Charging),
+            })
+            .collect(),
+        ),
+        Packet::PrimaryBud(PrimaryBud {
+            bud: Bud::Left,
+            active: false,
+            peer: true,
+        }),
+        Packet::DeviceInformation(DeviceInformation {
+            name: None,
+            model: Some("A3064".into()),
+            firmware: Some("91.123.4".into()),
+        }),
+    ];
+    crate::handle_packets(
+        engine,
+        Some(&mut harness.bridge),
+        &mut Default::default(),
+        packets,
+        at,
+    );
+    harness
+}
+
+fn controller_engine() -> protocol::engine::Engine {
+    protocol::engine::Engine::new(Some(protocol::MacAddress::new([3; 6])), Default::default())
+}
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_cancel_disarms_live_and_disconnected_sessions() {
+    for cancel_live in [true, false] {
+        let config = controller_config();
+        let mut engine = controller_engine();
+        let at = Instant::now();
+        let mut harness = attach_controller(&config, &mut engine, at);
+        assert!(harness.bridge.hold_started);
+        assert!(harness.bridge.case.is_none());
+        if cancel_live {
+            crate::cancel_update(&mut engine, Some(&config), Some(&mut harness.bridge), at);
+        }
+        engine.disconnected(at);
+        engine.cancel_update(); // The daemon always releases the old session's hold on link loss.
+        if !cancel_live {
+            crate::cancel_update(&mut engine, Some(&config), None, at);
+        }
+        let mut back = attach_controller(&config, &mut engine, at + Duration::from_secs(30));
+        assert!(
+            !back.bridge.hold_started,
+            "cancelled invocation must not offer again"
+        );
+        assert!(identify_case(&mut back).is_empty());
+    }
+}
+
+/// Process the stock parent's staging after the virtual case accepts a synthetic
+/// ticket. The only traffic in this test is sent over the local socket pair.
+fn ready_to_stage(harness: &mut VirtualCase) {
+    let offer = identify_case(harness);
+    let [offer] = offer.as_slice() else {
+        panic!("expected the stock case offer")
+    };
+    assert!(harness.case_message(13, &inner(offer)[6..]).is_empty());
+    assert_eq!(harness.case_message(6, &[0, 7, 0, 0, 0, 0, 0, 10]).len(), 1);
+    let mut body = vec![0; 84];
+    for (offset, value) in [
+        (0, 3u32),
+        (4, 44),
+        (8, 84),
+        (36, 44),
+        (40, 40),
+        (44, 40),
+        (68, 84),
+        (76, 84),
+    ] {
+        body[offset..offset + 4].copy_from_slice(&value.to_be_bytes());
+    }
+    body[48..52].copy_from_slice(b"IM4M");
+    let descriptor = [
+        &b"IM4M"[..],
+        &[0, 2, 0, 9],
+        &[0; 16],
+        &84u32.to_be_bytes(),
+        &[0, 1],
+    ]
+    .concat();
+    assert_eq!(harness.case_message(5, &descriptor).len(), 2);
+    let response = Message::DataResponse {
+        status: 0,
+        asset: 9,
+        offset: 0,
+        requested: 84,
+        data: &body,
+    }
+    .encode(10);
+    assert!(harness.case_message(7, &response[6..]).is_empty());
+    let (challenge, mut reply) = harness.bridge.challenge.take().unwrap();
+    reply.extend_from_slice(b"test");
+    reply[8..12].copy_from_slice(&88u32.to_be_bytes());
+    reply[80..84].copy_from_slice(&4u32.to_be_bytes());
+    let ticket = harness
+        .bridge
+        .case
+        .as_mut()
+        .unwrap()
+        .begin_rap_reply(challenge, reply, 50)
+        .unwrap();
+    assert!(
+        harness
+            .case_message(13, &inner(&uarp::frame(&ticket))[6..])
+            .is_empty()
+    );
+    assert_eq!(harness.case_message(6, &[0, 1, 0, 0, 0, 0, 0, 88]).len(), 1);
+    assert_eq!(harness.case_message(9, &[0, 1, 0, 1]).len(), 1);
+    assert!(harness.bridge.case.as_ref().unwrap().rose_unlocked());
+}
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_batch_sends_staged_replies_only_on_the_original_route() {
+    use protocol::engine::Effect;
+    let config = controller_config();
+    for remove in [false, true] {
+        config
+            .attempted
+            .store(false, std::sync::atomic::Ordering::Release);
+        let mut engine = controller_engine();
+        let at = Instant::now();
+        let mut harness = attach_controller(&config, &mut engine, at);
+        let settled = at + Duration::from_secs(30);
+        engine.tick(settled);
+        let ftab = config.buds.as_ref().unwrap().ftab();
+        let cap = ftab.start + (ftab.end - ftab.start) / 100 * 10;
+        let request = [
+            &1u16.to_be_bytes()[..],
+            &cap.to_be_bytes(),
+            &4u16.to_be_bytes(),
+        ]
+        .concat();
+        crate::handle_packets(
+            &mut engine,
+            Some(&mut harness.bridge),
+            &mut Default::default(),
+            vec![
+                Packet::Uarp(message(13, 30, &[0, 0, 0, 0, 0, 1, 0, 1])),
+                Packet::Uarp(message(6, 31, &request)),
+            ],
+            settled,
+        );
+        assert!(engine.case_relay_hold_ready());
+        ready_to_stage(&mut harness);
+        let staged = Message::Relay {
+            downstream: CASE,
+            message: &message(9, 201, &[0, 7, 0, 1]),
+        }
+        .encode(202);
+        let mut datagram = uarp::frame(&staged);
+        if remove {
+            datagram.extend(uarp::frame(&message(0x19, 203, &CASE.to_be_bytes())));
+        }
+        let effects = crate::handle_packets(
+            &mut engine,
+            Some(&mut harness.bridge),
+            &mut Default::default(),
+            parse_datagram(&datagram),
+            settled,
+        );
+        let sent: Vec<_> = effects
+            .iter()
+            .filter_map(|effect| {
+                let Effect::Send(frame) = effect else {
+                    return None;
+                };
+                let Some(Received::Relayed {
+                    downstream: CASE,
+                    message,
+                }) = Received::parse(crate::rose_trace::sent_uarp(frame)?)
+                else {
+                    return None;
+                };
+                Some(word16(&message[..2]))
+            })
+            .collect();
+        if remove {
+            assert!(harness.bridge.case.is_none());
+            assert!(sent.is_empty(), "queued ACK and Apply outlived their route");
+        } else {
+            assert_eq!(sent, [0x0f, 0x0a]);
+        }
+    }
 }

@@ -31,6 +31,18 @@ temporary files on exit.
 
 ## Prepare a Rap request and inspect a saved response
 
+For an installed controller, follow the [case helper installation
+instructions](../../../README.md#linux). The local preflight is
+`calvados firmware check-case-runtime`. The examples below use a separate
+builder in the working directory for offline analysis.
+
+To test a packaged installation, run `tools/firmware/rose/check_installed_runtime.sh PREFIX`
+from the repository root. Supply the directory containing `bin/calvados`
+and `lib/calvados/rap`. On Linux with unprivileged user namespaces, the
+test copies those files into a private mount and checks startup with and
+without the Arch file capability. It also checks the diagnostics for missing
+or unusable signing dependencies.
+
 For the host side of personalization, `prepare-rap` takes the original A3122
 9B47 ZIP, a decoded device parameter plist, and a new output path. Build the
 native helper against libtatsu and libplist, then run from the repository root:
@@ -229,7 +241,7 @@ the Bluetooth link across a lid close. It serves at most 10% of the original
 FTAB and never stages the earbud offer; the hold expires after about 30
 minutes. Start with both earbuds in the open, USB-C-powered case. Wait for
 the hold to be ready and close only on the operator's signal. Once the case
-appears as downstream endpoint 1 and reports a valid active version, this
+appears as downstream endpoint 1 and discovery finds an eligible running version, this
 mode offers the separately verified stock A3122 package. It serves the
 original ROSE payload. The opt-in case sender can also read a bounded
 `MTIC` or `CRSH` asset and confirm receipt before stock requests continue;
@@ -240,7 +252,9 @@ When the case offers IM4M, the signer maps the captured fields as described
 above, requests a ticket from Apple, and offers the reply as a host-originated
 IM4M asset in the same UARP session. Parent staging requires the case to
 confirm the ticket. The normal earbud updater and Android do not enter this
-mode. Earlier live sessions exposed two parser errors: challenge fields were
+mode. An explicit cancellation also covers later connections in the same
+daemon invocation. Replies to keepalive queries leave the transfer's idle
+deadline unchanged. Earlier live sessions exposed two parser errors: challenge fields were
 expected in the wrong metadata scope, then a
 successful Apple reply was rejected because it contained server metadata.
 Both parser paths and the resulting IM4M reply have been replayed offline,

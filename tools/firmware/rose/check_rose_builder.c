@@ -126,6 +126,10 @@ int main(int argc, char **argv)
     plist_t parameters = plist_new_dict(), request = tss_request_new(NULL), manifest = NULL;
     if (!parameters || !request)
         goto done;
+    if (argc == 2 && !strcmp(argv[1], "--check-runtime")) {
+        result = 0;
+        goto done;
+    }
     if (device_mode) {
         /* Private request bytes go to the coordinating process's pipe. Do
            not display a device's challenge on a terminal or create a file. */

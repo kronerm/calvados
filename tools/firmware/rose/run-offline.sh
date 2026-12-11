@@ -28,6 +28,9 @@ for model in A3122 A3064; do
     python3 -B "$here/check_native.py" "$scratch/builder" "$scratch/$model"
 done
 cargo test --locked --offline --workspace
+# The daemon_* tests need the local TLS worker created by check_daemon_session.py.
+A3122_9B47_ZIP=$case_zip A3064_9B47_ZIP=$buds_zip cargo test --locked --offline \
+    -p linux --bin calvados rap_session::integration:: -- --ignored --skip rap_session::integration::daemon_
 A3122_9B47_ZIP=$case_zip cargo test --locked --offline -p protocol --lib \
     uarp::case_transfer::tests::stock_9b47_serves_all_original_rose_but_requires_ticket_to_stage \
     -- --ignored --exact

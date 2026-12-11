@@ -125,6 +125,19 @@ systemctl --user daemon-reload && systemctl --user enable --now calvados
 
 After an update, install again and `systemctl --user restart calvados`.
 
+The Pro 3 case command also uses Python 3, curl, libtatsu and libplist.
+The Arch package includes the signing helper. Install its optional runtime
+dependencies with `sudo pacman -S --needed python curl libtatsu libplist`.
+For the Cargo installation above, install the development files for libtatsu
+and libplist, a C compiler, pkg-config and make. From the repository root run:
+
+```sh
+make -C tools/firmware/rose PREFIX="$HOME/.local" install
+~/.local/bin/calvados firmware check-case-runtime
+```
+
+The check uses local files and works with the case disconnected.
+
 The laptop stays connected but silent while the phone has the audio, and
 takes it when an MPRIS player starts playing audio on it. A player that
 only remote-controls another device (Spotify Connect and the like) doesn't
@@ -209,9 +222,16 @@ Apple archive includes a ROSE payload requiring a case-specific Rap ticket.
 reports the requirement. `calvados daemon-rap PAIRED_BT_ADDRESS ZIP` remains a
 diagnostic that does not start a transfer.
 
-The opt-in `calvados daemon-case-9b47 PAIRED_BT_ADDRESS CASE_ZIP BUDS_ZIP`
-command uses the verified A3122 and A3064 Apple archives. With both earbuds
-seated and the case powered by USB-C, begin with the lid open. The command
+The case updater uses the same D-Bus name as the regular daemon. If your
+user service is running, stop it for this session. Substitute the paired
+earbud address and the paths to the two original 9B47 archives, case first:
+
+```sh
+systemctl --user stop calvados
+calvados daemon-case-9b47 PAIRED_BT_ADDRESS CASE_ZIP BUDS_ZIP
+```
+
+Begin with both earbuds seated, the case powered by USB-C and the lid open. The command
 keeps the primary earbud's Bluetooth link across lid closure by offering the
 A3064 image, serving at most 10% of its original FTAB without staging it.
 Close the lid when Calvados reports the hold ready. The case then appears as
@@ -222,7 +242,10 @@ the ticket and stages the parent asset, the client acknowledges processing
 (`0x0F`), sends Apply Staged Assets (`0x0A`) on the same relay and checks the
 `0x0B` response. It does not offer 9B47 when the case already reports that
 version or newer. The normal earbud updater and Android do not enter this
-opt-in path.
+opt-in path. To cancel before Apply, run `calvados firmware cancel` in
+another terminal. A new attempt requires a new invocation. After the
+session, exit the foreground daemon with Ctrl-C and restore the service
+with `systemctl --user start calvados` if it was running before.
 
 This firmware path is experimental and provided as is, without warranty.
 Installing firmware can leave the case unusable; the person running it accepts

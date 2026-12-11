@@ -100,8 +100,37 @@ def _controller(channel, worker):
     return parser
 
 
+def _check_runtime(worker):
+    # Load the same trust store and resolve the native helper's shared symbols
+    # before the controller opens a Bluetooth session.
+    import ssl
+
+    from apple_tss import _APPLE_ROOT
+
+    try:
+        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=_APPLE_ROOT)
+    except (OSError, ssl.SSLError):
+        return 3
+    try:
+        curl = subprocess.run(["/usr/bin/curl", "--disable", "--version"], env={},
+                              capture_output=True, timeout=5, check=True)
+        if not any(b"https" in line.split()[1:] for line in curl.stdout.splitlines()
+                   if line.startswith(b"Protocols:")):
+            return 4
+    except (OSError, subprocess.SubprocessError):
+        return 4
+    try:
+        subprocess.run([worker.with_name("rose-builder"), "--check-runtime"],
+                       env={"LD_BIND_NOW": "1"}, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=True)
+    except (OSError, subprocess.SubprocessError):
+        return 5
+    return 0
+
+
 def main():
-    if len(sys.argv) != 4:
+    preflight = sys.argv[1:] == ["--check-runtime"]
+    if not preflight and len(sys.argv) != 4:
         return 2
     worker = Path(__file__).resolve()
     # -I drops script-relative imports. Only this installation's helpers belong here.
@@ -115,6 +144,8 @@ def main():
             parser = _controller(channel, worker)
             with open(os.devnull, "rb") as null:
                 os.dup2(null.fileno(), 0)
+            if preflight:
+                return _check_runtime(worker)
             archive, parent, builder = sys.argv[1:]
             if not os.path.samefile(builder, worker.with_name("rose-builder")):
                 return 2

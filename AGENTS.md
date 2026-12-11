@@ -225,7 +225,7 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   across a lid close, so the case tunnels through the primary as downstream
   1 and is asked its version; at most 10 % of `FTAB` served, never staged,
   withdrawn once the case answers or after 3 minutes (`Failure::NoCase`).
-  It can only work with a case on 9A348 or later: older cases never
+  On Pro 2 it can only work with a case on 9A348 or later: older cases never
   tunnel (switched off in their flash; docs/case.md), and only their Find
   My owner's Apple device can update them. When nothing newer than the
   running firmware exists, the probe offers the latest as the next release
@@ -233,6 +233,10 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   version word + 1, since the buds compare both against what runs); it
   can't stage (completion requires the image's `bver` to match the offer)
   and leaves only the inactive slot invalid, as any partial transfer.
+  The Linux A3122 command uses `Goal::HoldCaseRelay` for the primary and
+  a separate case transfer. The verified A3064 package stays in memory.
+  See [the A3122 session notes](docs/a3122-case-relay.md) for discovery,
+  ticket handling and Apply.
 - `news.rs` — `News`, calvados to calvados: `calvados` + format 1 + `1`
   exact firmware (3 × u32 BE), `2` + update state (two arguments, a
   version), `3` + the cycle's mask, or `4` + a name set here (UTF-8; the
@@ -268,8 +272,9 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   host joining second often gets no 0x1D.
 - The pods announce the other bud as downstream (0x17, acked with 0x18),
   and the case as downstream 1 while it tunnels through the primary (only
-  across a lid close with an offer held, and only from a case on 90.x;
-  docs/case.md). The case is then asked its version through the relay;
+  across a lid close with an offer held on Pro 2 cases running 90.x or
+  later, docs/case.md). The A3122 also announced endpoint 1 on 8B34.
+  The case is then asked its version through the relay;
   answers are logged (`UARP: the case's firmware`, `UARP: from
   downstream`). The pods' own offers (a dynamic `MTIC` asset, usage
   metrics) go unanswered; nothing is solicited. **Never offer the pods an
@@ -806,9 +811,9 @@ next session's version query shows it (`Done`). Done over AACP on Nov 14
 lid closed the primary let the link go 30 s in (probes held a first close 77 s and 2m20s; why it varies is open). Before that only over GATT with
 a Python tool, since removed (Oct 27, ~8 minutes; docs/uarp.md).
 
-Rules:
-- never an apply (no 0x0A message exists), never a solicitation; only
-  the offer, data responses, rescinds and acks;
+Rules for the earbud updater:
+- send the offer, data responses, rescinds and acks. Only the separate
+  Linux A3122 command sends Apply (0x0A) to a staged case;
 - preconditions (`update::check`): both buds in the case, the release
   newer than what runs; power is the pods' call (they defer until the case
   charges);

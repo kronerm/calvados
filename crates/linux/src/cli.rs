@@ -39,6 +39,7 @@ usage: calvados                      run the daemon
        calvados firmware inspect-rap-response FILE   inspect a saved TSS response offline
        calvados firmware replay-rap-reply REQUEST_ASSET TSS_RESPONSE PARENT_ID
                                     replay a saved ROSE exchange offline
+       calvados firmware check-case-runtime    check the installed signing helpers offline
        calvados firmware check-case-9b47 ZIP   check the A3122 archive offline
        calvados firmware try-probe-case
                                     ask the case its version through a bud

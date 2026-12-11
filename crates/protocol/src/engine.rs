@@ -1448,7 +1448,7 @@ impl Engine {
     /// own asset and must cancel this hold when it ends.
     pub fn start_case_relay_hold(
         &mut self,
-        package: Package,
+        package: &Package,
         now: Instant,
     ) -> Result<Vec<Effect>, Refusal> {
         if !self.is_connected() {
@@ -1471,7 +1471,7 @@ impl Engine {
             id: None,
         };
         self.may_start(&release, Goal::HoldCaseRelay)?;
-        let held = package.bumped();
+        let held = package.clone().bumped();
         tracing::info!(offered = %held.version(), "case relay: holding the primary without staging it");
         self.update = Some(Update::Running(Updater::new(
             held,
@@ -3453,11 +3453,11 @@ mod tests {
         fn case_relay_hold_is_explicit_and_survives_the_case_version_reply() {
             let mut e = ready();
             assert_eq!(
-                e.start_case_relay_hold(package(), later()),
+                e.start_case_relay_hold(&package(), later()),
                 Err(Refusal::WrongModel)
             );
             e.state.firmware.model = Some("A3064".into());
-            let fx = e.start_case_relay_hold(package(), later()).unwrap();
+            let fx = e.start_case_relay_hold(&package(), later()).unwrap();
             assert_eq!(kinds(&fx), [0x00, 0x01, 0x05]);
             let offer = &uarp(&fx)[2];
             assert_eq!(&offer[22..26], &349u32.to_be_bytes());

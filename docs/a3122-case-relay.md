@@ -209,25 +209,34 @@ A failed firmware installation can leave the case unusable. The operator
 accepts that risk and should verify the case model and both original Apple
 archives before starting.
 
+Run `calvados firmware check-case-runtime` after installing the case tools.
+It checks the signing worker, its authenticated connection to the installed
+controller, the CA file, curl and the native builder without opening BlueZ
+or contacting Apple. Both case commands perform this check at startup.
+The [Linux installation instructions](../README.md#linux) cover the Arch
+package and a user prefix. Stop the regular Calvados user service before
+starting either foreground daemon. Restart it after the session.
+
 The opt-in `calvados daemon-rap PAIRED_BT_ADDRESS ZIP` mode uses one selected,
 paired Bluetooth connection. It asks downstream endpoint 1 for information
 tag 2 but does not initiate a case transfer. A link loss or primary-bud
 switch ends the diagnostic session.
 
 The separate `calvados daemon-case-9b47 PAIRED_BT_ADDRESS CASE_ZIP BUDS_ZIP`
-mode uses the same paired peer. It identifies the selected case endpoint
-through a valid, nonzero active-version response after the Pro 3 primary
-accepts its hold.
-It also sends the model query in the discovery sequence observed on the live
-case, but treats its later reply as informational in active mode. The two
-ZIPs are the original, separately verified Apple 9B47 packages for A3122 and
+mode uses the same paired peer. Once the Pro 3 primary accepts its hold,
+the controller queries the case model and active version on that route.
+An incompatible model rules out an offer in either response order. If the
+model query goes unanswered for two seconds, the case can proceed on the
+selected route using its active version. A later contradictory model reply
+stops the transfer.
+
+Calvados verifies both original Apple 9B47 ZIPs, one for A3122 and one for
 A3064. It first offers the A3064 image to the primary earbud with an
-advertised version bump, but serves no more than 10% of its original FTAB.
-This temporary offer is intended to keep
-the Bluetooth link across lid closure. Calvados never completes or stages it
-and retires the hold after about 30 minutes. With both earbuds seated and
-USB-C power connected, begin with the lid open. Wait until Calvados reports
-the earbud hold ready; close the lid only when the operator signals.
+advertised version bump. It serves at most 10% of the original FTAB to keep
+the Bluetooth link open across lid closure. Calvados never stages this
+temporary offer and retires it after about 30 minutes. Start with both
+earbuds seated, USB-C power connected and the lid open. When Calvados
+reports that the earbud hold is ready, close the lid.
 When endpoint 1 appears and is identified, the host offers the unmodified
 Apple A3122 9B47 archive through the primary earbud. It serves requested
 stock case bytes, including all of ROSE. If the case offers an IM4M challenge,
@@ -240,7 +249,9 @@ Staged Assets request (`0x0A`) on that same relay and checks the exact `0x0B`
 response. Status 0 with flags 1 reports success; the running version must
 still be read from a new session. If the relay drops before the response, the
 Apply result is unknown and the command does not retry blindly. A case
-already reporting 9B47 or newer receives no stock offer. USB-C supplies
+already reporting 9B47 or newer receives no stock offer. An explicit
+`calvados firmware cancel` disarms this invocation across reconnects,
+including while the controller is still waiting for the case. USB-C supplies
 power; UARP uses Bluetooth through the earbud. This mode is isolated from the
 normal earbud update and Android.
 
