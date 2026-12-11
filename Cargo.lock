@@ -588,9 +588,11 @@ name = "firmware-fetch"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "hex",
  "plist",
  "protocol",
  "sha2 0.10.9",
+ "tempfile",
  "tracing",
  "ureq",
  "zip",

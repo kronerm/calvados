@@ -77,6 +77,23 @@ case: [sibling-and-case.md](sibling-and-case.md), [case.md](case.md).
   at 12:10: the next session's query read 9.1.47 (0x1D
   `91.3431046004000000.29`), `Done`.
 
+### AirPods Pro 3 on Linux
+
+On an A3063 primary running 8B34, both GATT and AACP returned UARP
+protocol 5 and running version `8.1.34.0` (information tag 5). With both
+buds in the open, USB-powered case and Linux as the only connected host,
+the A3064 9B47 package went from the first data request to `Staged` in
+6 min 10 s over AACP. After about 30 minutes with the lid closed and the
+case charging, Calvados reported `updated to 9.1.47`. An independent GATT
+read returned protocol 6 and `9.1.47.0` for the running firmware (tag 5).
+Tag 6 still returned `8.1.34.0` in that session. No case image was offered.
+
+The A3064 catalog lists the firmware as `91.3431000029700000.0`. Its
+build label `9B47` supplies the release number; the SuperBinary header
+confirms `9.1.47`. Apple's A3122 case archive also says 9B47 and contains
+a different SuperBinary. Both manifests name `AirPods3,4`, so the build
+label and product type alone cannot distinguish the two downloads.
+
 ## Calvados (controller side)
 
 `protocol::{uarp, superbinary, update}` and the engine (AGENTS.md has the
@@ -98,13 +115,18 @@ details). Only over AACP 0x4F, and only once the session has settled and
   confirm installation.
   If the relay drops before 0x0B, the outcome is unknown and the client does
   not retry Apply on a new session.
-- The package is checked first as the pods check it (header, ranges,
-  `FTAB`'s SHA-256; §4).
+- Before extraction, the host checks the full ZIP against the catalog's
+  SHA-256 when provided. It then checks the SuperBinary version, header,
+  ranges and `FTAB` digest (§4). Build labels can be shared by different
+  products; only archives matching the catalog digest are reused.
 - Offer unanswered for 10 s: `NoAnswer` (another host holds the
   endpoint). No request for 60 s: rescind (`NotStarted`, `Stalled`; the
   pods have no timeout of their own). A drop: re-offer the identical
   package (resumes, update-host.md); more than 3 drops without a request
-  or 5 min down: `Lost`. Done once the running version reaches the staged.
+  or 5 min down: `Lost`. After staging, a new session reads the running
+  version once it is the sole host, even if it remembers the version from
+  before installation. The update finishes when the running version reaches
+  the target. A peer reporting `Staged` also blocks a new earbud offer.
 - `Goal::ProbeCase`: an offer only to hold the pods across a lid close so
   the case tunnels through as downstream 1 and is asked its version; at
   most 10 % of `FTAB` served, never staged, withdrawn once the case answers

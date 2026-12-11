@@ -2,10 +2,11 @@
 //! [`Engine`], with the notification as output.
 
 use std::path::PathBuf;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, Weak};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crossbeam_channel::Sender;
 use firmware_fetch::{Catalog, Client};
 use jni::JavaVM;
 
@@ -55,7 +56,7 @@ pub(crate) enum Event {
     /// current release, `None` when it failed.
     Catalog(Vec<String>, Option<Release>),
     /// The release's package for the update, `None` when it couldn't be had.
-    Package(Option<Package>),
+    Package(u64, Option<Package>),
     Stop,
 }
 
@@ -88,15 +89,17 @@ impl Playing {
 }
 
 /// Sender into the running service loop.
-static EVENTS: Mutex<Option<crossbeam_channel::Sender<Event>>> = Mutex::new(None);
+static EVENTS: Mutex<Option<Arc<Sender<Event>>>> = Mutex::new(None);
 
 /// Spawn the service loop and route [`post`]ed events to it.
 pub(crate) fn start(jvm: JavaVM) {
     let (events, rx) = crossbeam_channel::unbounded();
+    let events = Arc::new(events);
+    let replies = Arc::downgrade(&events);
     *EVENTS.lock().unwrap() = Some(events);
     let spawned = thread::Builder::new()
         .name("service-main".into())
-        .spawn(move || service_main(jvm, rx));
+        .spawn(move || service_main(jvm, rx, replies));
     if let Err(e) = spawned {
         tracing::error!("failed to spawn the service loop: {e}");
     }
@@ -141,7 +144,11 @@ impl Conn {
     }
 }
 
-fn service_main(jvm: JavaVM, events: crossbeam_channel::Receiver<Event>) {
+fn service_main(
+    jvm: JavaVM,
+    events: crossbeam_channel::Receiver<Event>,
+    replies: Weak<Sender<Event>>,
+) {
     // `None` disables the peer handoff; local playback still works.
     let settings = Settings::load(bluetooth::load_setting);
     let mut engine = Engine::new(resolve_local_mac(), settings);
@@ -219,7 +226,9 @@ fn service_main(jvm: JavaVM, events: crossbeam_channel::Receiver<Event>) {
                 }
                 catalog.found(models, release);
             }
-            Some(Event::Package(package)) => effects.extend(engine.package(package, now)),
+            Some(Event::Package(download_id, package)) => {
+                effects.extend(engine.package(download_id, package, now))
+            }
             Some(Event::Nearby(advertisers)) => {
                 let keys = bluetooth::stored_keys()
                     .inspect_err(|e| tracing::warn!("reading the AirPods' keys: {e:#}"))
@@ -265,14 +274,14 @@ fn service_main(jvm: JavaVM, events: crossbeam_channel::Receiver<Event>) {
                         .as_deref()
                         .and_then(|model| catalog.latest(model))
                         .cloned();
-                    match engine
-                        .prepare_update(release.clone(), crate::proto::update::Goal::Install)
-                    {
-                        Ok(started) => {
-                            effects.extend(started);
-                            if let Some(release) = release {
-                                fetch_package(&client, release, cache.clone());
-                            }
+                    match engine.prepare_update(release, crate::proto::update::Goal::Install) {
+                        Ok(request) => {
+                            effects.extend(request.effects);
+                            let cache = cache.clone();
+                            fetch_in_service(&client, &replies, move |client| {
+                                let package = client.fetch(&request.release, cache.as_deref());
+                                Event::Package(request.download_id, package)
+                            });
                         }
                         // The engine shows it as the update's status.
                         Err(refusal) => tracing::info!(%refusal, "firmware update refused"),
@@ -362,7 +371,10 @@ fn service_main(jvm: JavaVM, events: crossbeam_channel::Receiver<Event>) {
 
         let model = engine.state().firmware.model.as_deref();
         if let Some(models) = model.and_then(|model| catalog.due(model, now)) {
-            check_catalog(&client, models);
+            fetch_in_service(&client, &replies, move |client| {
+                let release = client.release(&models);
+                Event::Catalog(models, release)
+            });
         }
 
         // Post only changes, throttled; a change during the pause is posted
@@ -416,23 +428,21 @@ fn save_crash_log(pods: MacAddress, bud: u8, data: &[u8]) {
     }
 }
 
-/// Ask the catalog for `models` on a thread; the answer comes back as
-/// [`Event::Catalog`].
-fn check_catalog(client: &Client, models: Vec<String>) {
+/// A fetch may outlive the Android service that requested it. Deliver its
+/// result only to that loop: a replacement engine starts numbering at one
+/// again. A weak sender also lets a stopped loop disconnect immediately.
+fn fetch_in_service(
+    client: &Client,
+    replies: &Weak<Sender<Event>>,
+    fetch: impl FnOnce(&Client) -> Event + Send + 'static,
+) {
     let client = client.clone();
+    let replies = replies.clone();
     thread::spawn(move || {
-        let release = client.release(&models);
-        post(Event::Catalog(models, release));
-    });
-}
-
-/// `release`'s package, cached or downloaded, on a thread; reported as
-/// [`Event::Package`].
-fn fetch_package(client: &Client, release: Release, cache: Option<PathBuf>) {
-    let client = client.clone();
-    thread::spawn(move || {
-        let package = client.fetch(&release, cache.as_deref());
-        post(Event::Package(package));
+        let result = fetch(&client);
+        if let Some(events) = replies.upgrade() {
+            let _ = events.send(result);
+        }
     });
 }
 
@@ -554,6 +564,39 @@ fn resolve_local_mac() -> Option<MacAddress> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn firmware_workers_reply_to_the_service_that_started_them() {
+        let (sender, events) = crossbeam_channel::unbounded();
+        let service = Arc::new(sender);
+        fetch_in_service(&Client::default(), &Arc::downgrade(&service), |_| {
+            Event::Package(1, None)
+        });
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(3)),
+            Ok(Event::Package(1, None))
+        ));
+    }
+
+    #[test]
+    fn a_stopped_service_disconnects_while_a_firmware_fetch_is_blocked() {
+        let (sender, events) = crossbeam_channel::unbounded();
+        let service = Arc::new(sender);
+        let (started, fetching) = crossbeam_channel::bounded(0);
+        let (finish, pending) = crossbeam_channel::bounded::<()>(0);
+        fetch_in_service(&Client::default(), &Arc::downgrade(&service), move |_| {
+            started.send(()).unwrap();
+            let _ = pending.recv();
+            Event::Package(2, None)
+        });
+        fetching.recv_timeout(Duration::from_secs(3)).unwrap();
+        drop(service);
+        assert!(matches!(
+            events.recv_timeout(Duration::from_secs(3)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
+        ));
+        drop(finish);
+    }
 
     #[test]
     fn a_call_over_media() {

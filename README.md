@@ -29,7 +29,7 @@ are a tap away.
 
 | | Minimum | Tested with |
 |---|---|---|
-| AirPods | AirPods Pro 2 (other AACP AirPods may work) | AirPods Pro 2 (USB-C) |
+| AirPods | AirPods Pro 2 (other AACP AirPods may work) | AirPods Pro 2 (USB-C), plus [earbud firmware updates](#updating-the-airpods-firmware) on Pro 3 |
 | Android | 12, with an Xposed framework on libxposed API 101 ([Vector] 2.1+) | 16 and 17 (Pixel 9) |
 | BlueZ | 5.60 | 5.87 |
 | PipeWire | 0.3 | 1.6.8 |
@@ -172,7 +172,10 @@ offer **Update**.
    "Staged: close the lid".
 3. Close the lid and leave the case plugged in for about 30 minutes: the
    case installs it on both buds.
-4. Open the lid; the new version shows once they're connected.
+4. Open the lid and reconnect. If the display still says "Staged" and two
+   hosts are connected, disconnect the other host briefly. Calvados can
+   then read the running version from the earbuds. While either host
+   reports a staged update, leave the case to finish installing it.
 
 If it fails, the line says why; close and reopen the case and try again.
 The AirPods talk updates with one device at a time: calvados leaves that
@@ -182,8 +185,14 @@ shows the progress meanwhile.
 
 **How safe is it?** The AirPods only accept Apple-signed firmware newer
 than what they run, and install it themselves, as they do from an iPhone.
-It was done from Linux (9.0.348 to 9.1.47); the phone runs the same code.
+Linux updates have been verified on AirPods Pro 2 (USB-C) from 9A348 to
+9B47 and on AirPods Pro 3 (A3063 primary) from 8B34 to 9B47. The Android
+app uses the same update engine. See the [hardware results](docs/uarp.md#observed-on-real-pods).
 Still, if an update goes wrong, only Apple can fix it.
+
+**AirPods Pro 3 earbuds.** The earbud updater uses the A3064 catalog
+when the primary reports A3063 or A3064. The A3122 case has a separate
+package and update command, described below.
 
 **AirPods Pro 2 charging case.** Its firmware is in the same package but is
 never offered. A case on firmware before 9.0 can be updated only by an

@@ -85,7 +85,7 @@ pub enum UpdateStatus {
 }
 
 impl UpdateStatus {
-    /// Not ended yet: [`Self::Staged`] is up to the case.
+    /// The host can still cancel this operation.
     pub fn is_active(self) -> bool {
         matches!(
             self,
@@ -95,6 +95,11 @@ impl UpdateStatus {
                 | Self::Transferring { .. }
                 | Self::Interrupted { .. }
         )
+    }
+
+    /// A new operation must wait for this host or the case to finish.
+    pub fn is_pending(self) -> bool {
+        !matches!(self, Self::Done(_) | Self::Failed(_))
     }
 
     /// As D-Bus and `calvados watch` name it.
@@ -1055,6 +1060,7 @@ mod tests {
             version,
             build: "9A348".into(),
             package: None,
+            archive_sha256: None,
             id: None,
         };
         let ready = state(EarStatus::InCase, ChargingStatus::Charging, OLD);

@@ -236,6 +236,7 @@ pub struct Engine {
     local_audio: LocalAudio,
     /// This host's firmware update; kept across sessions with the same pods.
     update: Option<Update>,
+    download_id: u64,
     /// The pods whose crash logs this run kept: fetching doesn't clear
     /// them, and they're announced again every session.
     crash_logs_kept: Option<MacAddress>,
@@ -384,6 +385,17 @@ enum VersionQuery {
     Answered(ExactVersion),
 }
 
+/// A successful preparation binds one platform download to one catalog release.
+/// Return its ID to [`Engine::package`] even when the fetch fails: cancellation
+/// or a new connection may have started another download in the meantime.
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
+pub struct PreparedUpdate {
+    pub download_id: u64,
+    pub release: Release,
+    pub effects: Vec<Effect>,
+}
+
 /// This host's firmware update.
 #[derive(Debug)]
 enum Update {
@@ -395,14 +407,6 @@ enum Update {
 }
 
 impl Update {
-    /// Done or failed (a refusal included): nothing left to resume.
-    fn is_over(&self) -> bool {
-        matches!(
-            self.status(),
-            UpdateStatus::Done(_) | UpdateStatus::Failed(_)
-        )
-    }
-
     fn status(&self) -> UpdateStatus {
         match self {
             Self::Downloading(..) => UpdateStatus::Downloading,
@@ -510,7 +514,7 @@ impl Engine {
         self.update = self
             .update
             .take()
-            .filter(|update| same && !update.is_over());
+            .filter(|update| same && update.status().is_pending());
         self.link = Link::Up(Session::new(pods, now));
         vec![Effect::Send(handshake())]
     }
@@ -1414,7 +1418,7 @@ impl Engine {
         &mut self,
         release: Option<Release>,
         goal: Goal,
-    ) -> Result<Vec<Effect>, Refusal> {
+    ) -> Result<PreparedUpdate, Refusal> {
         let release = self.may_update(release, goal).inspect_err(|&refusal| {
             // Shown as the update's status on both UIs, like a failure, when
             // there's something to do about it; not over a running update,
@@ -1425,11 +1429,16 @@ impl Engine {
         })?;
         tracing::info!(%release, ?goal, "firmware update: fetching the package");
         self.latest = Some(release.clone());
-        self.update = Some(Update::Downloading(release, goal));
+        self.download_id += 1;
+        self.update = Some(Update::Downloading(release.clone(), goal));
         if let Some(session) = self.session_mut() {
             session.told = None;
         }
-        Ok(self.tell_update(UpdateStatus::Downloading))
+        Ok(PreparedUpdate {
+            download_id: self.download_id,
+            release,
+            effects: self.tell_update(UpdateStatus::Downloading),
+        })
     }
 
     /// Begin the deliberately incomplete earbud offer that keeps the primary
@@ -1451,11 +1460,12 @@ impl Engine {
         ) {
             return Err(Refusal::WrongModel);
         }
-        if self.update_status().is_some_and(UpdateStatus::is_active) {
+        if self.update_status().is_some_and(UpdateStatus::is_pending) {
             return Err(Refusal::Running);
         }
         let release = Release {
             version: package.version(),
+            archive_sha256: None,
             build: String::new(),
             package: None,
             id: None,
@@ -1481,13 +1491,14 @@ impl Engine {
     }
 
     fn may_update(&self, release: Option<Release>, goal: Goal) -> Result<Release, Refusal> {
+        // Preserve the operation across reconnects and while the case applies it.
+        if self.update_status().is_some_and(UpdateStatus::is_pending) {
+            return Err(Refusal::Running);
+        }
         if !self.is_connected() {
             return Err(Refusal::NotConnected);
         }
         let release = release.ok_or(Refusal::NoRelease)?;
-        if self.update_status().is_some_and(UpdateStatus::is_active) {
-            return Err(Refusal::Running);
-        }
         self.may_start(&release, goal).map(|()| release)
     }
 
@@ -1497,7 +1508,7 @@ impl Engine {
         let peer_running = self
             .state
             .peer_update
-            .is_some_and(|peer| peer.status.is_active());
+            .is_some_and(|peer| peer.status.is_pending());
         if !self.is_connected() {
             Err(Refusal::NotConnected)
         } else if peer_running {
@@ -1512,7 +1523,15 @@ impl Engine {
 
     /// The package [`Engine::prepare_update`] asked for, `None` when it
     /// couldn't be had: checked again, then offered.
-    pub fn package(&mut self, package: Option<Package>, now: Instant) -> Vec<Effect> {
+    pub fn package(
+        &mut self,
+        download_id: u64,
+        package: Option<Package>,
+        now: Instant,
+    ) -> Vec<Effect> {
+        if self.download_id != download_id {
+            return Vec::new();
+        }
         let Some(Update::Downloading(release, goal)) = &self.update else {
             return Vec::new();
         };
@@ -1587,8 +1606,7 @@ impl Engine {
             _ => (false, false),
         };
         let firmware = &self.state.firmware;
-        let ask = firmware.exact.is_none()
-            && (staged || firmware.reported.is_none())
+        let ask = (staged || (firmware.exact.is_none() && firmware.reported.is_none()))
             && self.state.sole_host().is_some();
         offer
             || self
@@ -3165,6 +3183,7 @@ mod tests {
                 version: version.parse().ok()?,
                 build: String::new(),
                 package: None,
+                archive_sha256: None,
                 id: None,
             })
         }
@@ -3275,8 +3294,8 @@ mod tests {
         }
 
         fn running(e: &mut Engine) {
-            e.prepare_update(release(), Goal::Install).unwrap();
-            let fx = e.package(Some(package()), later());
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
+            let fx = e.package(request.download_id, Some(package()), later());
             assert_eq!(told(&fx), [News::Update(UpdateStatus::Offered)]);
             assert_eq!(kinds(&fx), [0x00, 0x01, 0x05], "offered at once");
         }
@@ -3400,9 +3419,9 @@ mod tests {
         fn a_case_probe_ends_once_the_case_answered() {
             let mut e = ready();
             e.set_case_model_query(true);
-            e.prepare_update(release(), Goal::ProbeCase).unwrap();
+            let request = e.prepare_update(release(), Goal::ProbeCase).unwrap();
             assert_eq!(
-                kinds(&e.package(Some(package()), later())),
+                kinds(&e.package(request.download_id, Some(package()), later())),
                 [0x00, 0x01, 0x05]
             );
             from_pods(&mut e, 0x17, &[0, 1], later());
@@ -3496,8 +3515,8 @@ mod tests {
                 e.prepare_update(release(), Goal::Install).err(),
                 Some(Refusal::NotNewer)
             );
-            e.prepare_update(release(), Goal::ProbeCase).unwrap();
-            let offer = uarp(&e.package(Some(package()), later()))
+            let request = e.prepare_update(release(), Goal::ProbeCase).unwrap();
+            let offer = uarp(&e.package(request.download_id, Some(package()), later()))
                 .into_iter()
                 .find(|message| message[1] == 0x05)
                 .unwrap();
@@ -3532,7 +3551,7 @@ mod tests {
             e.disconnected(later());
             e.connected(mac(PODS), back);
             e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), back);
-            feed_at(&mut e, CONNECTED_DEVICES, back);
+            feed_at(&mut e, LOCAL_ALONE, back);
             settle(&mut e, back);
             assert_eq!(kinds(&e.tick(back + UARP_SETTLE)), []);
             assert_eq!(e.state().firmware.exact, "9.0.348".parse().ok());
@@ -3583,6 +3602,24 @@ mod tests {
         }
 
         #[test]
+        fn a_cancelled_download_cannot_finish_a_new_request() {
+            let mut e = ready();
+            let old = e
+                .prepare_update(release(), Goal::Install)
+                .unwrap()
+                .download_id;
+            e.cancel_update();
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
+            assert!(e.package(old, None, later()).is_empty());
+            assert!(e.package(old, Some(package()), later()).is_empty());
+            assert_eq!(e.update_status(), Some(UpdateStatus::Downloading));
+            assert!(
+                !e.package(request.download_id, Some(package()), later())
+                    .is_empty()
+            );
+        }
+
+        #[test]
         fn only_pods_ready_for_it_are_updated() {
             let mut e = ready();
             assert_eq!(
@@ -3611,7 +3648,7 @@ mod tests {
                 Err(Refusal::NotConnected)
             );
             let mut e = ready();
-            let fx = e.prepare_update(release(), Goal::Install).unwrap();
+            let fx = e.prepare_update(release(), Goal::Install).unwrap().effects;
             assert_eq!(told(&fx), [News::Update(UpdateStatus::Downloading)]);
             assert_eq!(
                 e.prepare_update(release(), Goal::Install),
@@ -3653,6 +3690,7 @@ mod tests {
         #[test]
         fn an_update_runs_until_staged_and_tells_the_peer() {
             let mut e = ready();
+            running_version(&mut e, [7, 1, 21]);
             running(&mut e);
             let ftab = package().ftab();
             let request = [&[0, 1][..], &ftab.start.to_be_bytes(), &[0, 4]].concat();
@@ -3669,14 +3707,26 @@ mod tests {
             assert_eq!(kinds(&fx), [0x0f]);
             assert_eq!(told(&fx), [News::Update(UpdateStatus::Staged)]);
             assert_eq!(e.update_status(), Some(UpdateStatus::Staged));
+            assert_eq!(
+                e.prepare_update(release(), Goal::Install),
+                Err(Refusal::Running)
+            );
+            assert_eq!(e.update_status(), Some(UpdateStatus::Staged));
             // The lid closed, the pods came back on the new firmware.
             reconnect(&mut e, Duration::from_secs(1800));
             let back = now() + Duration::from_secs(1800);
             e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), back);
-            feed(&mut e, CONNECTED_DEVICES);
+            feed_at(&mut e, CONNECTED_DEVICES, back);
             settle(&mut e, back);
-            assert_eq!(kinds(&e.tick(back + UARP_SETTLE)), [], "PEER is connected");
-            assert_eq!(kinds(&feed(&mut e, LOCAL_ALONE)), [0x00, 0x01, 0x03]);
+            let settled = back + UARP_SETTLE;
+            assert_eq!(kinds(&e.tick(settled)), [], "PEER is connected");
+            assert_eq!(e.state().firmware.exact, "7.1.21".parse().ok());
+            assert_eq!(e.update_status(), Some(UpdateStatus::Staged));
+            assert_eq!(
+                kinds(&feed_at(&mut e, LOCAL_ALONE, settled)),
+                [0x00, 0x01, 0x03]
+            );
+            assert_eq!(kinds(&e.tick(settled)), [], "asked once");
             let fx = running_version(&mut e, [9, 0, 348]);
             let done = UpdateStatus::Done("9.0.348".parse().unwrap());
             assert_eq!(told(&fx), [], "no other host to tell");
@@ -3688,6 +3738,10 @@ mod tests {
             let mut e = ready();
             running(&mut e);
             e.disconnected(later());
+            assert!(matches!(
+                e.prepare_update(release(), Goal::Install),
+                Err(Refusal::Running)
+            ));
             assert_eq!(
                 e.update_status(),
                 Some(UpdateStatus::Interrupted { percent: 0 })
@@ -3746,33 +3800,34 @@ mod tests {
             );
             // Cancelled while downloading: the package comes to nothing.
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
             e.cancel_update();
-            assert_eq!(e.package(Some(package()), later()), []);
+            assert_eq!(e.package(request.download_id, Some(package()), later()), []);
         }
 
         #[test]
         fn a_package_is_checked_again() {
             let mut e = ready();
-            e.prepare_update(release_of("9.0.349"), Goal::Install)
+            let request = e
+                .prepare_update(release_of("9.0.349"), Goal::Install)
                 .unwrap();
-            e.package(Some(package()), later());
+            e.package(request.download_id, Some(package()), later());
             assert_eq!(
                 e.update_status(),
                 Some(UpdateStatus::Failed(Failure::Download)),
                 "not the release's"
             );
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
             e.state.firmware.exact = "9.0.348".parse().ok();
-            e.package(Some(package()), later());
+            e.package(request.download_id, Some(package()), later());
             assert_eq!(
                 e.update_status(),
                 Some(UpdateStatus::Failed(Failure::Refused(Refusal::NotNewer)))
             );
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
-            let fx = e.package(None, later());
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
+            let fx = e.package(request.download_id, None, later());
             assert_eq!(
                 told(&fx),
                 [News::Update(UpdateStatus::Failed(Failure::Download))]
@@ -3783,6 +3838,32 @@ mod tests {
         fn from_peer(news: News) -> Vec<u8> {
             let frame = crate::protocol::news(mac(LOCAL), &news);
             routing_frame(&frame[14..])
+        }
+
+        #[test]
+        fn a_staged_peer_blocks_a_new_update_until_it_finishes() {
+            let mut e = ready();
+            feed(&mut e, &from_peer(News::Update(UpdateStatus::Staged)));
+            assert_eq!(
+                e.prepare_update(release(), Goal::Install),
+                Err(Refusal::PeerRunning)
+            );
+            assert_eq!(e.update_status(), None);
+            let done = UpdateStatus::Done("9.0.348".parse().unwrap());
+            feed(&mut e, &from_peer(News::Update(done)));
+            assert!(e.prepare_update(release(), Goal::ProbeCase).is_ok());
+        }
+
+        #[test]
+        fn a_peer_staging_during_download_blocks_the_offer() {
+            let mut e = ready();
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
+            feed(&mut e, &from_peer(News::Update(UpdateStatus::Staged)));
+            let fx = e.package(request.download_id, Some(package()), later());
+            let refused = UpdateStatus::Failed(Failure::Refused(Refusal::PeerRunning));
+            assert_eq!(kinds(&fx), []);
+            assert_eq!(told(&fx), [News::Update(refused)]);
+            assert_eq!(e.update_status(), Some(refused));
         }
 
         #[test]
