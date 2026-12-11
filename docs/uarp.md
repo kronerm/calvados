@@ -107,8 +107,11 @@ details). Only over AACP 0x4F, and only once the session has settled and
   0x11), rescind (asset 1), acks 0x0F and 0x18, and the relay 0x1B to the
   case (downstream 1). **Never 0x0A (apply), never a solicitation.**
 - Before extraction, the host checks the full ZIP against the catalog's
-  SHA-256 when provided. It then checks the SuperBinary version, header,
-  ranges and `FTAB` digest (§4). Build labels can be shared by different
+  SHA-256 when provided. The asset's `FirmwareBundle` and the bundle's
+  `FirmwareImageFile` select the image. Without naming metadata, the host
+  uses the original `Firmware.acsw/firmware.uarp` layout. It validates complete
+  40-byte payload headers, ranges, SuperBinary version and the `FTAB` digest
+  (§4). Build labels can be shared by different
   products; only archives matching the catalog digest are reused.
 - Offer unanswered for 10 s: `NoAnswer` (another host holds the
   endpoint). No request for 60 s: rescind (`NotStarted`, `Stalled`; the

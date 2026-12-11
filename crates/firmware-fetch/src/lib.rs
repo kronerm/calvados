@@ -13,6 +13,7 @@ use protocol::firmware::{BuildId, Release};
 use protocol::superbinary::Package;
 use sha2::{Digest as _, Sha256};
 
+mod archive;
 mod catalog;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -20,11 +21,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// For the package: 11 MB zipped for 9A348.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
-/// The SuperBinary inside the asset's zip.
-const PACKAGE_NAME: &str = "AssetData/Firmware.acsw/firmware.uarp";
-/// Its build's `SourceVersion` and `BuildVersion`, as the pods report them.
-const VERSION_NAME: &str = "AssetData/Firmware.acsw/version.plist";
-
 /// The checks so far, by product (its models, as asked); owned by the
 /// platform's loop.
 #[derive(Default)]
@@ -141,12 +137,8 @@ impl Client {
             },
         );
         let mut archive = zip::ZipArchive::new(zip)?;
-        let mut xml = Vec::new();
-        archive
-            .by_name(VERSION_NAME)?
-            .take(64 * 1024)
-            .read_to_end(&mut xml)?;
-        let plist = plist::Value::from_reader_xml(xml.as_slice())?;
+        let bundle = archive::bundle_path(&mut archive)?;
+        let plist = archive::plist(&mut archive, &format!("{bundle}/version.plist"))?;
         let text = |key| plist.as_dictionary()?.get(key)?.as_string();
         let (source, build) = text("SourceVersion")
             .zip(text("BuildVersion"))
@@ -276,10 +268,7 @@ fn checked_zip(zip: &[u8], release: &Release) -> anyhow::Result<Package> {
 
 fn unzip(zip: &[u8]) -> anyhow::Result<Vec<u8>> {
     let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
-    let mut file = archive.by_name(PACKAGE_NAME)?;
-    let mut bytes = Vec::with_capacity(usize::try_from(file.size()).unwrap_or(0));
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    archive::image(&mut archive)
 }
 
 /// Concurrent downloads each get a private temporary file. Readers see a
