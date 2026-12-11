@@ -268,8 +268,7 @@ def im4m_device_parameters(blob, components, parent):
     return device
 
 
-# A type inventory of Rose request fields. The native helper copies
-# SocLiveNonce because the current libtatsu Rose builder does not.
+# Plist types used by the Rose request inventory.
 PARAMETERS = {
     "BoardID": int, "ChipID": int, "ECID": int, "Nonce": bytes, "NonceHash": bytes,
     "ProductionMode": bool, "SecurityDomain": int, "SecurityMode": bool,

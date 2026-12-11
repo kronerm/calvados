@@ -189,7 +189,8 @@ can be checked. All other bulk values stay redacted. A dynamic offer's tag
 describes the offer. Only the asset contents can establish its payload tag.
 
 The native check uses the public component measurements as inputs to the
-[Rose builder in libtatsu](https://github.com/libimobiledevice/libtatsu/blob/5be0a015d293fe942833ea4bf5d14d98e539fd4f/src/tss.c).
+[Rose builder in the system libtatsu](https://github.com/libimobiledevice/libtatsu/commit/b4294b5f5358df10a9c5e01e09662ab50d89aacc).
+The helper fills in `Rap,SocLiveNonce` only if an older library omits the supplied value.
 The original BuildManifest contributes zero Rap measurements; the three
 verified entries contribute three. A request flag is distinct from a
 ticket issued by Apple. A captured A3122 challenge establishes the request

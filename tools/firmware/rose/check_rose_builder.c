@@ -163,16 +163,11 @@ int main(int argc, char **argv)
     plist_dict_set_item(parameters, "Manifest", manifest);
     if (tss_request_add_rose_tags(request, parameters, NULL) < 0)
         goto done;
-    if (device_mode) {
-        /* libtatsu currently omits this CoreUARP dynamic-IM4M field. */
-        plist_t live = plist_dict_get_item(parameters, "Rap,SocLiveNonce");
-        if (live) {
-            plist_t copy = plist_copy(live);
-            if (!copy)
-                goto done;
-            plist_dict_set_item(request, "Rap,SocLiveNonce", copy);
-        }
-    }
+    /* libtatsu before b4294b5 omits this optional boolean. */
+    const char *live_nonce = "Rap,SocLiveNonce";
+    if (plist_dict_get_item(parameters, live_nonce) && !plist_dict_get_item(request, live_nonce) &&
+        plist_dict_copy_bool(request, parameters, live_nonce, NULL) != PLIST_ERR_SUCCESS)
+        goto done;
     char *xml = NULL;
     uint32_t length = 0;
     if (plist_to_xml(request, &xml, &length) == PLIST_ERR_SUCCESS) {

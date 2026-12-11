@@ -14,7 +14,6 @@ def check_device_request(binary, measured, components):
     device = {"Rap,BoardID": 3, "Rap,ChipID": 7, "Rap,ECID": (1 << 63) + 1,
               "Rap,Nonce": b"synthetic-challenge", "Rap,ProductionMode": False,
               "Rap,SecurityDomain": 1, "Rap,SecurityMode": True,
-              "Rap,SocLiveNonce": False,
               "Rap,FdrRootCaDigest": bytes(range(48))}
     ignored = {"Rap,NonceHash": b"hash-only", "@Rap,Ticket": False,
                "Rap,RTKitOS": {"Digest": b"wrong"}, "Unknown": "private-marker"}
@@ -26,16 +25,20 @@ def check_device_request(binary, measured, components):
             params.write_bytes(plistlib.dumps(fields, fmt=plistlib.FMT_BINARY))
             return subprocess.run(command, capture_output=True, timeout=5)
 
-        result = run(device | ignored)
-        result.check_returncode()
-        doc = plistlib.loads(result.stdout)
-        expected = components | device
-        copied = {k: v for k, v in doc.items() if k.startswith("Rap,")}
-        if (copied != expected or any(type(copied[k]) is not type(v) for k, v in expected.items())
-                or doc.get("@Rap,Ticket") is not True or "Unknown" in doc or result.stderr):
-            raise ValueError("device request did not preserve the selected fields")
+        # Older libtatsu relies on the helper to preserve this optional flag.
+        for flag in ({}, {"Rap,SocLiveNonce": False}, {"Rap,SocLiveNonce": True}):
+            expected = components | device | flag
+            result = run(device | flag | ignored)
+            result.check_returncode()
+            doc = plistlib.loads(result.stdout)
+            copied = {k: v for k, v in doc.items() if k.startswith("Rap,")}
+            if (copied != expected or any(type(copied[k]) is not type(v) for k, v in expected.items())
+                    or doc.get("@Rap,Ticket") is not True or "Unknown" in doc or result.stderr):
+                raise ValueError("device request did not preserve the selected fields")
         # Exercise the native reader on the same input via inherited memfds.
         # libtatsu may generate new request metadata on every invocation.
+        device["Rap,SocLiveNonce"] = False
+        expected = components | device
         in_memory = plistlib.loads(rap_request_bytes(components, device | ignored, binary))
         if (in_memory.get("@Rap,Ticket") is not True or "Unknown" in in_memory or
                 {k: v for k, v in in_memory.items() if k.startswith("Rap,")} != expected):
