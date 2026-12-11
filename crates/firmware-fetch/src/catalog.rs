@@ -14,6 +14,10 @@ const PRODUCTS: &[&[&str]] = &[
 /// The models to ask the catalog for, in order, for pods reporting `model`
 /// (the primary bud's): its product's, or just itself when unknown.
 pub fn models(model: &str) -> Vec<String> {
+    // CoreUARP selects A3064 as A3065's MobileAsset model (docs/uarp.md).
+    if model == "A3065" {
+        return vec!["A3064".to_owned()];
+    }
     PRODUCTS
         .iter()
         .find(|models| models.contains(&model))
@@ -104,6 +108,7 @@ mod tests {
         assert_eq!(models("A3047"), ["A3048", "A2968", "A3047"]);
         assert_eq!(models("A3063"), ["A3064", "A3063"]);
         assert_eq!(models("A3064"), models("A3063"));
+        assert_eq!(models("A3065"), ["A3064"]);
         assert_eq!(models("A3122"), ["A3122"]);
         assert_eq!(models("A9999"), ["A9999"]);
         assert_eq!(
