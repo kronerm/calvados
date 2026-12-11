@@ -2,13 +2,15 @@
 
     python3 -I extract.py firmware.uarp OUTDIR
 
-Writes OUTDIR/<payload tag>/payload.bin and, for firmware tables (FTAB,
-R1FW, STFC, STFW), OUTDIR/<payload tag>/<entry tag>.bin. Formats:
-docs/firmware.md.
+Writes OUTDIR/<payload tag>/payload.bin and <entry tag>.bin alongside it
+for rkosftab payloads. When a tag repeats, the last occurrence keeps this
+path. Earlier occurrences use <tag>.1, <tag>.2, ... in directory order.
+See docs/firmware.md for the formats.
 """
-import os
 import struct
 import sys
+from collections import Counter
+from pathlib import Path
 
 FTAB_MAGIC = b"rkosftab"
 
@@ -17,9 +19,14 @@ def payloads(blob):
     """SuperBinary header (big-endian): payload headers at +36, each
     [length 4] [tag 4] … [offset 4] [size 4] at +32."""
     first, total = struct.unpack_from(">2I", blob, 36)
+    end = first + total
+    if end > len(blob):
+        raise ValueError("payload directory extends past the image")
     at = first
-    while at < first + total:
+    while at < end:
         length, tag = struct.unpack_from(">I4s", blob, at)
+        if length < 40 or length > end - at:
+            raise ValueError(f"invalid payload header length {length} at {at}")
         offset, size = struct.unpack_from(">2I", blob, at + 32)
         yield tag.decode("ascii", "replace"), blob[offset:offset + size]
         at += length
@@ -38,14 +45,21 @@ def entries(table):
 
 
 def main(uarp, out):
-    for tag, data in payloads(open(uarp, "rb").read()):
-        folder = os.path.join(out, tag)
-        os.makedirs(folder, exist_ok=True)
-        open(os.path.join(folder, "payload.bin"), "wb").write(data)
+    directory = list(payloads(memoryview(Path(uarp).read_bytes())))
+    totals = Counter(tag for tag, _ in directory)
+    seen = Counter()
+    root = Path(out)
+    for tag, data in directory:
+        seen[tag] += 1
+        # Older extractions left the last payload at the unsuffixed path.
+        name = tag if seen[tag] == totals[tag] else f"{tag}.{seen[tag]}"
+        folder = root / name
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "payload.bin").write_bytes(data)
         parts = [(t, d) for t, d in entries(data) if d]
         print(f"{tag} {len(data)}" + "".join(f"\n  {t} {len(d)}" for t, d in parts))
         for entry, part in parts:
-            open(os.path.join(folder, entry + ".bin"), "wb").write(part)
+            (folder / (entry + ".bin")).write_bytes(part)
 
 
 if __name__ == "__main__":
