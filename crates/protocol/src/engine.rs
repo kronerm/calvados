@@ -397,14 +397,6 @@ enum Update {
 }
 
 impl Update {
-    /// Done or failed (a refusal included): nothing left to resume.
-    fn is_over(&self) -> bool {
-        matches!(
-            self.status(),
-            UpdateStatus::Done(_) | UpdateStatus::Failed(_)
-        )
-    }
-
     fn status(&self) -> UpdateStatus {
         match self {
             Self::Downloading(..) => UpdateStatus::Downloading,
@@ -512,7 +504,7 @@ impl Engine {
         self.update = self
             .update
             .take()
-            .filter(|update| same && !update.is_over());
+            .filter(|update| same && update.status().is_pending());
         self.link = Link::Up(Session::new(pods, now));
         vec![Effect::Send(handshake())]
     }
@@ -1424,7 +1416,7 @@ impl Engine {
 
     fn may_update(&self, release: Option<Release>, goal: Goal) -> Result<Release, Refusal> {
         // Preserve the operation across reconnects and while the case applies it.
-        if self.update.as_ref().is_some_and(|update| !update.is_over()) {
+        if self.update_status().is_some_and(UpdateStatus::is_pending) {
             return Err(Refusal::Running);
         }
         if !self.is_connected() {
@@ -1440,7 +1432,7 @@ impl Engine {
         let peer_running = self
             .state
             .peer_update
-            .is_some_and(|peer| peer.status.is_active());
+            .is_some_and(|peer| peer.status.is_pending());
         if !self.is_connected() {
             Err(Refusal::NotConnected)
         } else if peer_running {
@@ -1537,8 +1529,7 @@ impl Engine {
             _ => (false, false),
         };
         let firmware = &self.state.firmware;
-        let ask = firmware.exact.is_none()
-            && (staged || firmware.reported.is_none())
+        let ask = (staged || (firmware.exact.is_none() && firmware.reported.is_none()))
             && self.state.sole_host().is_some();
         offer
             || self
@@ -3326,7 +3317,7 @@ mod tests {
             e.disconnected(later());
             e.connected(mac(PODS), back);
             e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), back);
-            feed_at(&mut e, CONNECTED_DEVICES, back);
+            feed_at(&mut e, LOCAL_ALONE, back);
             settle(&mut e, back);
             assert_eq!(kinds(&e.tick(back + UARP_SETTLE)), []);
             assert_eq!(e.state().firmware.exact, "9.0.348".parse().ok());
@@ -3465,6 +3456,7 @@ mod tests {
         #[test]
         fn an_update_runs_until_staged_and_tells_the_peer() {
             let mut e = ready();
+            running_version(&mut e, [7, 1, 21]);
             running(&mut e);
             let ftab = package().ftab();
             let request = [&[0, 1][..], &ftab.start.to_be_bytes(), &[0, 4]].concat();
@@ -3490,10 +3482,17 @@ mod tests {
             reconnect(&mut e, Duration::from_secs(1800));
             let back = now() + Duration::from_secs(1800);
             e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), back);
-            feed(&mut e, CONNECTED_DEVICES);
+            feed_at(&mut e, CONNECTED_DEVICES, back);
             settle(&mut e, back);
-            assert_eq!(kinds(&e.tick(back + UARP_SETTLE)), [], "PEER is connected");
-            assert_eq!(kinds(&feed(&mut e, LOCAL_ALONE)), [0x00, 0x01, 0x03]);
+            let settled = back + UARP_SETTLE;
+            assert_eq!(kinds(&e.tick(settled)), [], "PEER is connected");
+            assert_eq!(e.state().firmware.exact, "7.1.21".parse().ok());
+            assert_eq!(e.update_status(), Some(UpdateStatus::Staged));
+            assert_eq!(
+                kinds(&feed_at(&mut e, LOCAL_ALONE, settled)),
+                [0x00, 0x01, 0x03]
+            );
+            assert_eq!(kinds(&e.tick(settled)), [], "asked once");
             let fx = running_version(&mut e, [9, 0, 348]);
             let done = UpdateStatus::Done("9.0.348".parse().unwrap());
             assert_eq!(told(&fx), [], "no other host to tell");
@@ -3605,6 +3604,32 @@ mod tests {
         fn from_peer(news: News) -> Vec<u8> {
             let frame = crate::protocol::news(mac(LOCAL), &news);
             routing_frame(&frame[14..])
+        }
+
+        #[test]
+        fn a_staged_peer_blocks_a_new_update_until_it_finishes() {
+            let mut e = ready();
+            feed(&mut e, &from_peer(News::Update(UpdateStatus::Staged)));
+            assert_eq!(
+                e.prepare_update(release(), Goal::Install),
+                Err(Refusal::PeerRunning)
+            );
+            assert_eq!(e.update_status(), None);
+            let done = UpdateStatus::Done("9.0.348".parse().unwrap());
+            feed(&mut e, &from_peer(News::Update(done)));
+            assert!(e.prepare_update(release(), Goal::ProbeCase).is_ok());
+        }
+
+        #[test]
+        fn a_peer_staging_during_download_blocks_the_offer() {
+            let mut e = ready();
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
+            feed(&mut e, &from_peer(News::Update(UpdateStatus::Staged)));
+            let fx = e.package(request.download_id, Some(package()), later());
+            let refused = UpdateStatus::Failed(Failure::Refused(Refusal::PeerRunning));
+            assert_eq!(kinds(&fx), []);
+            assert_eq!(told(&fx), [News::Update(refused)]);
+            assert_eq!(e.update_status(), Some(refused));
         }
 
         #[test]

@@ -576,17 +576,24 @@ mod tests {
             events.recv_timeout(Duration::from_secs(3)),
             Ok(Event::Package(1, None))
         ));
+    }
 
-        // A stopped service disconnects even while its firmware fetch is blocked.
+    #[test]
+    fn a_stopped_service_disconnects_while_a_firmware_fetch_is_blocked() {
+        let (sender, events) = crossbeam_channel::unbounded();
+        let service = Arc::new(sender);
+        let (started, fetching) = crossbeam_channel::bounded(0);
         let (finish, pending) = crossbeam_channel::bounded::<()>(0);
         fetch_in_service(&Client::default(), &Arc::downgrade(&service), move |_| {
+            started.send(()).unwrap();
             let _ = pending.recv();
             Event::Package(2, None)
         });
+        fetching.recv_timeout(Duration::from_secs(3)).unwrap();
         drop(service);
         assert!(matches!(
-            events.try_recv(),
-            Err(crossbeam_channel::TryRecvError::Disconnected)
+            events.recv_timeout(Duration::from_secs(3)),
+            Err(crossbeam_channel::RecvTimeoutError::Disconnected)
         ));
         drop(finish);
     }

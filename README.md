@@ -172,7 +172,10 @@ offer **Update**.
    "Staged: close the lid".
 3. Close the lid and leave the case plugged in for about 30 minutes: the
    case installs it on both buds.
-4. Open the lid; the new version shows once they're connected.
+4. Open the lid and reconnect. If the display still says "Staged" and two
+   hosts are connected, disconnect the other host briefly. Calvados can
+   then read the running version from the earbuds. While either host
+   reports a staged update, leave the case to finish installing it.
 
 If it fails, the line says why; close and reopen the case and try again.
 The AirPods talk updates with one device at a time: calvados leaves that

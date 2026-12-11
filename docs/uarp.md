@@ -114,7 +114,10 @@ details). Only over AACP 0x4F, and only once the session has settled and
   endpoint). No request for 60 s: rescind (`NotStarted`, `Stalled`; the
   pods have no timeout of their own). A drop: re-offer the identical
   package (resumes, update-host.md); more than 3 drops without a request
-  or 5 min down: `Lost`. Done once the running version reaches the staged.
+  or 5 min down: `Lost`. After staging, a new session reads the running
+  version once it is the sole host, even if it remembers the version from
+  before installation. The update finishes when the running version reaches
+  the target. A peer reporting `Staged` also blocks a new earbud offer.
 - `Goal::ProbeCase`: an offer only to hold the pods across a lid close so
   the case tunnels through as downstream 1 and is asked its version; at
   most 10 % of `FTAB` served, never staged, withdrawn once the case answers
