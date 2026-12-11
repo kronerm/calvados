@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context as _, Result, ensure};
 use protocol::aacp::{Bud, Packet};
 use protocol::engine::{Effect, Engine};
-use protocol::firmware::ExactVersion;
+use protocol::firmware::{ExactVersion, Version};
 use protocol::superbinary::Package;
 use protocol::uarp::{
     self,
@@ -27,6 +27,7 @@ use protocol::uarp::{
 use protocol::update::Refusal;
 use serde_json::{Value, json};
 
+use crate::gatt_identity::{self, Identity};
 use crate::rose_trace::{Direction, Observer, sent_uarp};
 
 const MODEL_WAIT: Duration = Duration::from_secs(2);
@@ -403,6 +404,8 @@ enum StaleRoute {
 enum HoldWait {
     PrimaryRole,
     DeviceInformation,
+    PrimaryVersion,
+    RevisionMismatch,
     Refused(Refusal),
 }
 
@@ -413,12 +416,29 @@ impl std::fmt::Display for HoldWait {
             Self::DeviceInformation => {
                 f.write_str("waiting for the earbud model in AACP Device Information (0x1D)")
             }
+            Self::PrimaryVersion => {
+                f.write_str("waiting for the primary's active UARP version (tag 5)")
+            }
+            Self::RevisionMismatch => {
+                f.write_str("GATT revision disagrees with the primary's firmware")
+            }
             Self::Refused(Refusal::WrongModel) => {
                 f.write_str("the reported primary model is unsupported for the A3122 relay")
             }
             Self::Refused(reason) => std::fmt::Display::fmt(reason, f),
         }
     }
+}
+
+type DisRead = futures_util::future::BoxFuture<'static, Result<Identity>>;
+
+#[derive(Default)]
+enum DisLookup {
+    #[default]
+    Idle,
+    Reading(DisRead),
+    Ready(Identity),
+    Unavailable,
 }
 
 pub(super) struct RapBridge {
@@ -428,6 +448,8 @@ pub(super) struct RapBridge {
     // The engine keeps the last model for display across short reconnects.
     // A hold needs a model reported on this link by the current primary.
     primary_model_reported: bool,
+    native_revision: Option<String>,
+    dis: DisLookup,
     model: CaseModel,
     version_queried: bool,
     transfer: Option<Transfer>,
@@ -450,6 +472,8 @@ impl RapBridge {
             observer: Observer::default(),
             primary: None,
             primary_model_reported: false,
+            native_revision: None,
+            dis: DisLookup::Idle,
             model: CaseModel::NotQueried,
             version_queried: false,
             transfer: None,
@@ -474,6 +498,75 @@ impl RapBridge {
         Self::new(Arc::new(config))
     }
 
+    /// Owned by this route: disconnect, a role change or native identification
+    /// drops the in-flight read. BlueZ can take time to resolve its services.
+    pub fn gatt_read(&mut self, device: &bluer::Device) -> Option<&mut DisRead> {
+        if !self.config.update_case
+            || self.primary.is_none()
+            || self.primary_model_reported
+            || self.hold_started
+            || self.config.attempted.load(Ordering::Acquire)
+        {
+            return None;
+        }
+        if matches!(self.dis, DisLookup::Idle) {
+            let device = device.clone();
+            self.dis = DisLookup::Reading(Box::pin(async move {
+                tokio::time::timeout(Duration::from_secs(30), gatt_identity::read(&device))
+                    .await
+                    .context("GATT identity read timed out")?
+            }));
+        }
+        match &mut self.dis {
+            DisLookup::Reading(future) => Some(future),
+            _ => None,
+        }
+    }
+
+    pub fn accept_gatt_identity(&mut self, result: Result<Identity>) {
+        if self.primary.is_none() || self.primary_model_reported {
+            return;
+        }
+        self.dis = match result {
+            Ok(id) => {
+                tracing::info!(target: "calvados::rap", model = %id.model, revision = %id.firmware, "read paired earbud Device Information over GATT");
+                DisLookup::Ready(id)
+            }
+            Err(error) => {
+                tracing::info!(target: "calvados::rap", %error, "GATT identity unavailable; waiting for AACP Device Information (0x1D)");
+                DisLookup::Unavailable
+            }
+        };
+    }
+
+    /// Retire the GATT-authorized offer if the primary later contradicts it.
+    /// Discard frames queued for it earlier in the same datagram before cancel.
+    pub fn rejects_gatt_hold(&mut self, packet: &Packet) -> bool {
+        let DisLookup::Ready(id) = &self.dis else {
+            return false;
+        };
+        if !self.hold_started {
+            return false;
+        }
+        let conflicts = match packet {
+            Packet::DeviceInformation(info) => {
+                info.model.as_ref().is_some_and(|m| m != &id.model)
+                    || info.firmware.as_ref().is_some_and(|v| v != &id.firmware)
+            }
+            Packet::Uarp(bytes) => uarp::active_version_reply(bytes).is_some_and(|version| {
+                Version::of_running(&id.firmware) != Some(version.major_minor())
+            }),
+            _ => false,
+        };
+        if conflicts {
+            tracing::warn!(target: "calvados::rap", "primary identification conflicts with GATT; cancelling the case session");
+            self.config.cancel_update();
+            self.stale_route = Some(StaleRoute::Primary);
+            self.dis = DisLookup::Unavailable;
+        }
+        conflicts
+    }
+
     /// Begin the bounded hold with the A3064 package verified at startup.
     pub fn maybe_start_hold(&mut self, engine: &mut Engine, now: Instant) -> Vec<Effect> {
         if !self.config.update_case
@@ -485,21 +578,51 @@ impl RapBridge {
         let Some(package) = self.config.buds.as_ref() else {
             return Vec::new();
         };
-        let wait = if self.primary.is_none() {
-            HoldWait::PrimaryRole
-        } else if !self.primary_model_reported {
-            HoldWait::DeviceInformation
-        } else {
-            match engine.start_case_relay_hold(package, now) {
-                Ok(effects) => {
-                    self.hold_started = true;
-                    tracing::info!(target: "calvados::rap", model = engine.state().firmware.model.as_deref(), "A3064 link hold offered; waiting for the primary's acknowledgement");
-                    return effects;
-                }
-                Err(reason) => HoldWait::Refused(reason),
+        let start = if self.primary.is_none() {
+            return self.wait_for_hold(HoldWait::PrimaryRole);
+        } else if self.primary_model_reported {
+            engine.start_case_relay_hold(package, now)
+        } else if let DisLookup::Ready(id) = &self.dis {
+            if self
+                .native_revision
+                .as_ref()
+                .is_some_and(|native| native != &id.firmware)
+            {
+                return self.wait_for_hold(HoldWait::RevisionMismatch);
             }
+            if engine.relay_primary_version().is_none() {
+                self.wait_for_hold(HoldWait::PrimaryVersion);
+                return engine.request_relay_primary_version(now);
+            }
+            let Some(train) = Version::of_running(&id.firmware) else {
+                return self.wait_for_hold(HoldWait::RevisionMismatch);
+            };
+            match engine.start_gatt_case_relay_hold(package, &id.model, train, now) {
+                Err(Refusal::VersionUnknown) => {
+                    return self.wait_for_hold(HoldWait::RevisionMismatch);
+                }
+                result => result,
+            }
+        } else {
+            return self.wait_for_hold(HoldWait::DeviceInformation);
         };
-        // Battery and ear notifications can repeat while discovery is pending.
+        match start {
+            Ok(effects) => {
+                self.hold_started = true;
+                let (model, source) = match &self.dis {
+                    DisLookup::Ready(id) if !self.primary_model_reported => {
+                        (Some(id.model.as_str()), "GATT DIS + primary UARP")
+                    }
+                    _ => (engine.state().firmware.model.as_deref(), "AACP"),
+                };
+                tracing::info!(target: "calvados::rap", model, source, "A3064 link hold offered; waiting for the primary's acknowledgement");
+                effects
+            }
+            Err(reason) => self.wait_for_hold(HoldWait::Refused(reason)),
+        }
+    }
+
+    fn wait_for_hold(&mut self, wait: HoldWait) -> Vec<Effect> {
         if self.last_hold_wait != Some(wait) {
             tracing::info!(target: "calvados::rap", reason = %wait, "waiting to start the primary earbud hold");
             self.last_hold_wait = Some(wait);
@@ -658,8 +781,16 @@ impl RapBridge {
         mut next_outer_id: impl FnMut() -> Option<u16>,
     ) -> Vec<Vec<u8>> {
         match packet {
-            Packet::DeviceInformation(info) if info.model.is_some() => {
-                self.primary_model_reported = true;
+            Packet::DeviceInformation(info) => {
+                if let Some(revision) = &info.firmware {
+                    self.native_revision = Some(revision.clone());
+                }
+                if info.model.is_some() {
+                    self.primary_model_reported = true;
+                    if !self.hold_started {
+                        self.dis = DisLookup::Idle;
+                    }
+                }
                 Vec::new()
             }
             Packet::PrimaryBud(role) => {
@@ -673,6 +804,8 @@ impl RapBridge {
                     // The initial model and role reports can arrive in either order.
                     if self.primary.is_some() {
                         self.primary_model_reported = false;
+                        self.native_revision = None;
+                        self.dis = DisLookup::Idle;
                         self.hold_started = false;
                     }
                     self.primary = primary;

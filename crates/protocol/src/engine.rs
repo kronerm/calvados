@@ -314,6 +314,7 @@ impl Session {
                 hold: Some(now + UARP_SETTLE),
                 query: VersionQuery::Due,
                 identify_case: false,
+                verify_relay_version: false,
                 id: 0,
             },
             told: None,
@@ -365,6 +366,7 @@ struct Uarp {
     query: VersionQuery,
     /// Request the downstream model on this explicitly selected connection.
     identify_case: bool,
+    verify_relay_version: bool,
     /// For the engine's own messages (the updater counts its own).
     id: u16,
 }
@@ -380,6 +382,8 @@ impl Uarp {
 #[derive(Debug, Clone, Copy)]
 enum VersionQuery {
     Due,
+    /// A selected case controller still has to write the request to its socket.
+    Queued,
     Sent,
     /// Its answer, for hosts that join.
     Answered(ExactVersion),
@@ -525,6 +529,36 @@ impl Engine {
         if let Some(session) = self.session_mut() {
             session.uarp.identify_case = enabled;
         }
+    }
+
+    /// Direct tag 5 on this connection and primary role. Peer news and
+    /// downstream replies cannot establish the primary's running version.
+    pub fn relay_primary_version(&self) -> Option<ExactVersion> {
+        let uarp = &self.session()?.uarp;
+        match uarp.query {
+            VersionQuery::Answered(version) if uarp.identify_case => Some(version),
+            _ => None,
+        }
+    }
+
+    /// Confirm the direct tag 5 query was written on this route. A buffered
+    /// answer in the datagram that queued it cannot answer that request.
+    pub fn case_message_sent(&mut self, message: &[u8]) {
+        if matches!(message, [0, 3, 0, 4, _, _, 0, 0, 0, 5])
+            && let Some(session) = self.session_mut()
+            && matches!(session.uarp.query, VersionQuery::Queued)
+        {
+            session.uarp.query = VersionQuery::Sent;
+        }
+    }
+
+    /// Check a DIS firmware revision against the primary even after a short
+    /// reconnect for which the engine has retained the last display version.
+    pub fn request_relay_primary_version(&mut self, now: Instant) -> Vec<Effect> {
+        if let Some(session) = self.session_mut() {
+            session.uarp.verify_relay_version = true;
+        }
+        self.settle_uarp(now)
     }
 
     /// Reserve an outer UARP message ID for an explicitly selected case
@@ -1451,11 +1485,35 @@ impl Engine {
         package: &Package,
         now: Instant,
     ) -> Result<Vec<Effect>, Refusal> {
+        self.start_relay_hold(package, None, now)
+    }
+
+    /// The DIS model identifies the paired product. Confirm its reported
+    /// firmware train against the current primary before offering its shared image.
+    pub fn start_gatt_case_relay_hold(
+        &mut self,
+        package: &Package,
+        model: &str,
+        firmware: crate::firmware::Version,
+        now: Instant,
+    ) -> Result<Vec<Effect>, Refusal> {
+        if self.relay_primary_version().map(ExactVersion::major_minor) != Some(firmware) {
+            return Err(Refusal::VersionUnknown);
+        }
+        self.start_relay_hold(package, Some(model), now)
+    }
+
+    fn start_relay_hold(
+        &mut self,
+        package: &Package,
+        gatt_model: Option<&str>,
+        now: Instant,
+    ) -> Result<Vec<Effect>, Refusal> {
         if !self.is_connected() {
             return Err(Refusal::NotConnected);
         }
         if !matches!(
-            self.state.firmware.model.as_deref(),
+            gatt_model.or(self.state.firmware.model.as_deref()),
             Some("A3063" | "A3064" | "A3065")
         ) {
             return Err(Refusal::WrongModel);
@@ -1606,8 +1664,10 @@ impl Engine {
             _ => (false, false),
         };
         let firmware = &self.state.firmware;
-        let ask = (staged || (firmware.exact.is_none() && firmware.reported.is_none()))
-            && self.state.sole_host().is_some();
+        let verify_relay = self.session().is_some_and(|s| s.uarp.verify_relay_version);
+        let ask =
+            (verify_relay || staged || (firmware.exact.is_none() && firmware.reported.is_none()))
+                && self.state.sole_host().is_some();
         offer
             || self
                 .session()
@@ -1633,7 +1693,11 @@ impl Engine {
         }
         tracing::info!("asking the pods for their exact firmware");
         if let Some(session) = self.session_mut() {
-            session.uarp.query = VersionQuery::Sent;
+            session.uarp.query = if session.uarp.identify_case {
+                VersionQuery::Queued
+            } else {
+                VersionQuery::Sent
+            };
         }
         uarp::running_version_query()
             .iter()
@@ -1723,6 +1787,10 @@ impl Engine {
     fn primary_changes(&mut self, now: Instant) -> Vec<Effect> {
         if let Some(session) = self.session_mut() {
             session.uarp.hold = Some(now + UARP_SETTLE);
+            if session.uarp.identify_case {
+                session.uarp.query = VersionQuery::Due;
+                session.uarp.verify_relay_version = false;
+            }
         }
         self.with_updater(|updater| {
             if !updater.is_up() && updater.goal() != Goal::HoldCaseRelay {
@@ -1739,7 +1807,16 @@ impl Engine {
     fn uarp_received(&mut self, message: &[u8], now: Instant) -> Vec<Effect> {
         match Received::parse(message) {
             Some(Received::RunningVersion(exact)) => {
-                if let Some(session) = self.session_mut() {
+                let ready = self.uarp_ready(now);
+                if let Some(session) = self.session_mut()
+                    && (!session.uarp.identify_case
+                        || (ready
+                            && matches!(
+                                session.uarp.query,
+                                VersionQuery::Sent | VersionQuery::Answered(_)
+                            )
+                            && uarp::active_version_reply(message).is_some()))
+                {
                     session.uarp.query = VersionQuery::Answered(exact);
                 }
                 self.running_firmware(exact)
@@ -1900,7 +1977,7 @@ impl Engine {
             VersionQuery::Answered(exact) => Some(exact),
             // Asked in an earlier session.
             VersionQuery::Due => self.state.firmware.exact,
-            VersionQuery::Sent => None,
+            VersionQuery::Queued | VersionQuery::Sent => None,
         });
         queried
             .map(News::Firmware)

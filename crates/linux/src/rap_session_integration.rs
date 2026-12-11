@@ -90,6 +90,23 @@ impl VirtualCase {
         assert_eq!(frame, &buffer[..len]);
     }
 
+    fn write_uarp(&mut self, engine: &mut Engine, effects: &[Effect]) {
+        for effect in effects {
+            if let Effect::Send(frame) = effect
+                && let Some(message) = crate::rose_trace::sent_uarp(frame)
+            {
+                self.send_host(frame);
+                engine.case_message_sent(message);
+            }
+        }
+    }
+
+    fn settle_without_offer(&mut self, engine: &mut Engine, now: Instant) {
+        let effects = engine.tick(now);
+        assert!(bud_offer(&effects).is_none());
+        self.write_uarp(engine, &effects);
+    }
+
     fn poll(&mut self) -> (Option<Outcome>, Vec<Vec<u8>>) {
         let id = &mut self.host_id;
         self.bridge.poll(|| {
@@ -210,16 +227,19 @@ fn model_reply(harness: &mut VirtualCase, status: u16, name: &[u8]) -> Vec<Vec<u
     harness.case_message(4, &fields)
 }
 
-fn running_reply(harness: &mut VirtualCase, running: [u32; 4]) -> Vec<Vec<u8>> {
+fn running_fields(running: [u32; 4]) -> Vec<u8> {
     let words = running.map(u32::to_be_bytes);
-    let version = [
+    [
         &0u16.to_be_bytes()[..],
         &5u32.to_be_bytes(),
         &16u32.to_be_bytes(),
         words.as_flattened(),
     ]
-    .concat();
-    harness.case_message(4, &version)
+    .concat()
+}
+
+fn running_reply(harness: &mut VirtualCase, running: [u32; 4]) -> Vec<Vec<u8>> {
+    harness.case_message(4, &running_fields(running))
 }
 fn identify_case(harness: &mut VirtualCase) -> Vec<Vec<u8>> {
     query_case(harness);
@@ -806,10 +826,14 @@ fn controller_config() -> std::sync::Arc<super::Config> {
 }
 
 fn bud_information(model: Option<&str>) -> Packet {
+    bud_information_on(model, "91.123.4")
+}
+
+fn bud_information_on(model: Option<&str>, revision: &str) -> Packet {
     Packet::DeviceInformation(protocol::aacp::device_information::DeviceInformation {
         name: None,
         model: model.map(str::to_owned),
-        firmware: Some("91.123.4".into()),
+        firmware: Some(revision.into()),
     })
 }
 
@@ -843,6 +867,7 @@ fn attach_controller(
     };
     let mut harness = VirtualCase::new(RapBridge::new(std::sync::Arc::clone(config)));
     engine.connected(protocol::MacAddress::new(config.peer.0), at);
+    engine.set_case_model_query(true);
     let mut packets = vec![
         Packet::HandshakeAck(HandshakeStatus::Accepted),
         Packet::ConnectedDevices(vec![engine.local_mac().unwrap()]),
@@ -875,6 +900,328 @@ fn attach_controller(
 
 fn controller_engine() -> Engine {
     Engine::new(Some(protocol::MacAddress::new([3; 6])), Default::default())
+}
+
+fn gatt_identity(harness: &mut VirtualCase, model: &str, firmware: &str) {
+    harness
+        .bridge
+        .accept_gatt_identity(Ok(crate::gatt_identity::Identity {
+            model: model.to_owned(),
+            firmware: firmware.to_owned(),
+        }));
+}
+
+fn primary_8b41() -> Packet {
+    Packet::Uarp(message(4, 17, &running_fields([8, 1, 41, 0])))
+}
+
+#[derive(Clone, Copy)]
+enum Report {
+    Dis,
+    PrimaryTag5,
+}
+
+impl Report {
+    fn deliver(self, harness: &mut VirtualCase, engine: &mut Engine, now: Instant) -> Vec<Effect> {
+        match self {
+            Self::Dis => {
+                gatt_identity(harness, "A3065", "81.123.4");
+                harness.bridge.maybe_start_hold(engine, now)
+            }
+            Self::PrimaryTag5 => harness.handle_packets(engine, vec![primary_8b41()], now),
+        }
+    }
+}
+
+const REPORT_ORDERS: [(Report, Report); 2] = [
+    (Report::Dis, Report::PrimaryTag5),
+    (Report::PrimaryTag5, Report::Dis),
+];
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_uses_live_gatt_and_primary_version_without_device_information() {
+    for (first, second) in REPORT_ORDERS {
+        let config = controller_config();
+        let mut engine = controller_engine();
+        let at = Instant::now();
+        let mut harness = attach_controller(&config, &mut engine, at, None);
+        let settled = at + Duration::from_secs(30);
+        let query = engine.tick(settled);
+        assert!(query.iter().any(|effect| matches!(effect, Effect::Send(frame)
+            if crate::rose_trace::sent_uarp(frame).is_some_and(|message|
+                message.starts_with(&3u16.to_be_bytes()) && message[6..] == 5u32.to_be_bytes()
+            )
+        )));
+        assert!(bud_offer(&query).is_none());
+        harness.write_uarp(&mut engine, &query);
+        let first = first.deliver(&mut harness, &mut engine, settled);
+        assert!(bud_offer(&first).is_none());
+        harness.write_uarp(&mut engine, &first);
+        let effects = second.deliver(&mut harness, &mut engine, settled);
+        assert!(engine.state().firmware.model.is_none());
+        assert!(engine.state().firmware.reported.is_none());
+        let offer = bud_offer(&effects).expect("same-role DIS and primary tag 5 allow the hold");
+        let buds = config.buds.as_ref().unwrap();
+        assert_eq!(&offer[6..], &buds.clone().bumped().offer(1).encode(1)[6..]);
+        let ftab = buds.ftab();
+        let cap = ftab.start + (ftab.end - ftab.start) / 100 * 10;
+        let request = [
+            &1u16.to_be_bytes()[..],
+            &(cap - 4).to_be_bytes(),
+            &8u16.to_be_bytes(),
+        ]
+        .concat();
+        let replies = harness.handle_packets(
+            &mut engine,
+            vec![
+                Packet::Uarp(message(13, 30, &offer[6..])),
+                Packet::Uarp(message(6, 31, &request)),
+            ],
+            settled,
+        );
+        let served = replies
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::Send(frame) => crate::rose_trace::sent_uarp(frame)
+                    .filter(|m| m.starts_with(&7u16.to_be_bytes())),
+                _ => None,
+            })
+            .expect("primary received the remaining four bytes up to the cap");
+        assert_eq!(
+            &served[18..],
+            &buds.bytes()[(cap - 4) as usize..cap as usize]
+        );
+        assert!(harness.bridge.hold_acknowledged);
+
+        let discovery = harness.handle_packets(
+            &mut engine,
+            vec![Packet::Uarp(message(0x17, 32, &CASE.to_be_bytes()))],
+            settled,
+        );
+        harness.write_uarp(&mut engine, &discovery);
+        assert!(model_reply(&mut harness, 0, b"A3122").is_empty());
+        let offers = running_reply(&mut harness, [8, 0, 357, 0]);
+        let [case_offer] = offers.as_slice() else {
+            panic!("expected one offer on the case relay")
+        };
+        let case_offer = inner(case_offer);
+        assert_eq!(word16(&case_offer[..2]), 5);
+        assert_eq!(&case_offer[6..], &config.package.offer(7).encode(1)[6..]);
+    }
+}
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_refuses_conflicting_or_downstream_identity() {
+    let config = controller_config();
+    for (model, revision, packet) in [
+        ("A3048", "81.123.4", primary_8b41()),
+        ("A3065", "91.123.4", primary_8b41()),
+        (
+            "A3065",
+            "81.123.4",
+            Packet::Uarp(
+                Message::Relay {
+                    downstream: CASE,
+                    message: &message(4, 17, &running_fields([8, 1, 41, 0])),
+                }
+                .encode(17),
+            ),
+        ),
+    ] {
+        let at = Instant::now();
+        let mut engine = controller_engine();
+        let mut harness = attach_controller(&config, &mut engine, at, None);
+        let settled = at + Duration::from_secs(30);
+        harness.settle_without_offer(&mut engine, settled);
+        gatt_identity(&mut harness, model, revision);
+        let effects = harness.handle_packets(&mut engine, vec![packet], settled);
+        assert!(bud_offer(&effects).is_none());
+        assert!(!harness.bridge.hold_started);
+    }
+}
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_requires_a_written_query_and_a_well_formed_tag_5() {
+    let config = controller_config();
+    let mut engine = controller_engine();
+    let at = Instant::now();
+    let mut harness = attach_controller(&config, &mut engine, at, None);
+    gatt_identity(&mut harness, "A3065", "81.123.4");
+    let settled = at + Duration::from_secs(30);
+    let queued = harness.handle_packets(
+        &mut engine,
+        vec![primary_bud(Bud::Left), primary_8b41()],
+        settled,
+    );
+    assert!(bud_offer(&queued).is_none());
+    assert!(engine.relay_primary_version().is_none());
+    harness.write_uarp(&mut engine, &queued);
+    let complete = running_fields([8, 1, 41, 0]);
+    let mut short = complete.clone();
+    short[6..10].copy_from_slice(&12u32.to_be_bytes());
+    let trailing = [&complete[..], &[0]].concat();
+    let mut outside_payload = message(4, 17, &complete);
+    outside_payload.push(0);
+    for malformed in [
+        message(4, 17, &short),
+        message(4, 17, &trailing),
+        outside_payload,
+    ] {
+        let effects = harness.handle_packets(&mut engine, vec![Packet::Uarp(malformed)], settled);
+        assert!(bud_offer(&effects).is_none());
+        assert!(engine.relay_primary_version().is_none());
+    }
+    let effects = harness.handle_packets(&mut engine, vec![primary_8b41()], settled);
+    assert!(bud_offer(&effects).is_some());
+}
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_checks_native_revision_even_without_a_native_model() {
+    let config = controller_config();
+    let mut engine = controller_engine();
+    let at = Instant::now();
+    let mut harness = attach_controller(&config, &mut engine, at, None);
+    let settled = at + Duration::from_secs(30);
+    harness.settle_without_offer(&mut engine, settled);
+    harness.handle_packets(
+        &mut engine,
+        vec![bud_information_on(None, "81.123.5"), primary_8b41()],
+        settled,
+    );
+    assert!(engine.relay_primary_version().is_some());
+    let effects = Report::Dis.deliver(&mut harness, &mut engine, settled);
+    assert!(bud_offer(&effects).is_none());
+    assert!(!harness.bridge.hold_started);
+}
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_invalidates_gatt_and_primary_version_on_route_change() {
+    let config = controller_config();
+    for reconnect in [true, false] {
+        for (first, second) in REPORT_ORDERS {
+            let mut engine = controller_engine();
+            let at = Instant::now();
+            let mut harness = attach_controller(&config, &mut engine, at, None);
+            let first_settled = at + Duration::from_secs(30);
+            harness.settle_without_offer(&mut engine, first_settled);
+            let effects = first.deliver(&mut harness, &mut engine, first_settled);
+            assert!(bud_offer(&effects).is_none());
+            harness.write_uarp(&mut engine, &effects);
+            let changed = first_settled + Duration::from_secs(5);
+            if reconnect {
+                engine.disconnected(first_settled);
+                engine.cancel_update();
+                harness = attach_controller(&config, &mut engine, changed, None);
+            } else {
+                harness.handle_packets(&mut engine, vec![primary_bud(Bud::Right)], changed);
+            }
+            if matches!(first, Report::PrimaryTag5) {
+                // A buffered reply can precede the new role's first query.
+                let buffered = harness.handle_packets(&mut engine, vec![primary_8b41()], changed);
+                assert!(bud_offer(&buffered).is_none());
+                assert!(engine.relay_primary_version().is_none());
+            }
+            let settled = changed + Duration::from_secs(30);
+            harness.settle_without_offer(&mut engine, settled);
+            let effects = second.deliver(&mut harness, &mut engine, settled);
+            assert!(bud_offer(&effects).is_none());
+            assert!(!harness.bridge.hold_started);
+            harness.write_uarp(&mut engine, &effects);
+            let effects = first.deliver(&mut harness, &mut engine, settled);
+            assert!(bud_offer(&effects).is_some());
+        }
+    }
+}
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_prefers_the_native_primary_report() {
+    let config = controller_config();
+    for (native, gatt, supported) in [("A3048", "A3065", false), ("A3064", "A3048", true)] {
+        let at = Instant::now();
+        let mut engine = controller_engine();
+        let mut harness = attach_controller(&config, &mut engine, at, None);
+        gatt_identity(&mut harness, gatt, "81.123.4");
+        let settled = at + Duration::from_secs(30);
+        harness.settle_without_offer(&mut engine, settled);
+        let effects = harness.handle_packets(
+            &mut engine,
+            vec![bud_information_on(Some(native), "81.123.4"), primary_8b41()],
+            settled,
+        );
+        assert_eq!(bud_offer(&effects).is_some(), supported);
+        assert_eq!(engine.state().firmware.model.as_deref(), Some(native));
+    }
+}
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_retires_gatt_hold_and_queued_data_on_native_conflict() {
+    let config = controller_config();
+    let mut engine = controller_engine();
+    let at = Instant::now();
+    let mut harness = attach_controller(&config, &mut engine, at, None);
+    let settled = at + Duration::from_secs(30);
+    harness.settle_without_offer(&mut engine, settled);
+    let effects = Report::Dis.deliver(&mut harness, &mut engine, settled);
+    harness.write_uarp(&mut engine, &effects);
+    let effects = Report::PrimaryTag5.deliver(&mut harness, &mut engine, settled);
+    let offer = bud_offer(&effects).expect("A3065 hold offered");
+    let replies = harness.handle_packets(
+        &mut engine,
+        vec![
+            Packet::Uarp(message(13, 30, &offer[6..])),
+            Packet::Uarp(message(6, 31, &[0, 1, 0, 0, 0, 0, 0, 4])),
+            bud_information_on(Some("A3048"), "81.123.4"),
+        ],
+        settled,
+    );
+    let sent: Vec<_> = replies
+        .iter()
+        .filter_map(|effect| match effect {
+            Effect::Send(frame) => crate::rose_trace::sent_uarp(frame).map(|m| word16(&m[..2])),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !sent.contains(&7),
+        "queued stock bytes survived a conflicting native report"
+    );
+    assert!(sent.contains(&0x0c), "the primary hold was not rescinded");
+    assert!(config.attempted.load(std::sync::atomic::Ordering::Acquire));
+    assert!(!harness.bridge.hold_acknowledged);
+    assert!(
+        bud_offer(&harness.handle_packets(
+            &mut engine,
+            vec![bud_information(Some("A3065"))],
+            settled
+        ))
+        .is_none()
+    );
+}
+
+#[test]
+#[ignore = "requires both pinned stock archives"]
+fn case_controller_drops_an_unfinished_read_when_the_primary_changes() {
+    let config = controller_config();
+    let mut engine = controller_engine();
+    let at = Instant::now();
+    let mut harness = attach_controller(&config, &mut engine, at, None);
+    let (guard, mut dropped) = tokio::sync::oneshot::channel::<()>();
+    harness.bridge.dis = super::DisLookup::Reading(Box::pin(async move {
+        let _guard = guard;
+        std::future::pending().await
+    }));
+    harness.handle_packets(&mut engine, vec![primary_bud(Bud::Right)], at);
+    assert!(matches!(
+        dropped.try_recv(),
+        Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+    ));
 }
 
 #[test]

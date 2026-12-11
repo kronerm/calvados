@@ -337,6 +337,15 @@ impl<'a> Received<'a> {
     }
 }
 
+/// A complete successful information response carrying tag 5's four words.
+pub fn active_version_reply(message: &[u8]) -> Option<ExactVersion> {
+    let [0, 4, 0, 26, _, _, 0, 0, 0, 0, 0, 5, 0, 0, 0, 16, value @ ..] = message else {
+        return None;
+    };
+    let value: &[u8; 16] = value.try_into().ok()?;
+    Some(ExactVersion::from_be_bytes(value.first_chunk()?))
+}
+
 /// The messages asking for the running firmware, in order: Sync, version
 /// discovery, the information request.
 pub fn running_version_query() -> [Vec<u8>; 3] {

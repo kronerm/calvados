@@ -221,9 +221,11 @@ bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 
 **AirPods Pro 3 charging case (A3122).** The separate Linux case updater
 accepts a primary reporting A3063, A3064 or A3065. The A3065 relay has been
-tested only in software with the original 9B47 archives. If the daemon is
-waiting for AACP Device Information (`0x1D`), keep the lid open until it
-identifies the primary and reports that the hold is ready.
+tested only in software with the original 9B47 archives. If AACP Device
+Information (`0x1D`) is missing, the daemon can also read the paired device's
+GATT model and firmware revision. It checks the firmware train against the
+active primary's own UARP reply before offering the shared earbud image.
+Keep the lid open until the log says `case may now be closed`.
 
 In the hardware run, with the earbuds on 9B47, the case reported 8B34
 through the primary when the lid closed. The case archive includes a ROSE

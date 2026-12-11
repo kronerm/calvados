@@ -7,6 +7,7 @@ mod case_runtime;
 mod cli;
 mod dbus;
 mod firmware;
+mod gatt_identity;
 mod hci;
 mod mpris;
 mod pipewire;
@@ -249,6 +250,7 @@ enum Aacp<'a> {
 /// What the connection brought.
 enum Arrived {
     Attached(MacAddress),
+    GattIdentity,
     Packets(Vec<Packet>),
 }
 
@@ -281,7 +283,24 @@ impl<'a> Aacp<'a> {
                 *self = Self::Up(Box::new(session));
                 Ok(Arrived::Attached(pods))
             }
-            Self::Up(session) => receive(session).await.map(Arrived::Packets),
+            Self::Up(session) => {
+                let packets = receive(&session.stream, &mut session.buf);
+                if let Some(bridge) = session.rap.as_mut()
+                    && let Some(read) = bridge.gatt_read(&session.device)
+                {
+                    tokio::select! {
+                        biased;
+                        // Process any pending role change or native identity first.
+                        received = packets => received.map(Arrived::Packets),
+                        result = read => {
+                            bridge.accept_gatt_identity(result);
+                            Ok(Arrived::GattIdentity)
+                        }
+                    }
+                } else {
+                    packets.await.map(Arrived::Packets)
+                }
+            }
         }
     }
 
@@ -351,6 +370,8 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                     }
                     effects
                 },
+                Ok(Arrived::GattIdentity) => aacp.session_mut().and_then(|s| s.rap.as_mut())
+                    .map(|bridge| bridge.maybe_start_hold(&mut engine, Instant::now())).unwrap_or_default(),
                 Ok(Arrived::Packets(packets)) => handle_packets(
                     &mut engine, aacp.session_mut().and_then(|s| s.rap.as_mut()),
                     &mut observer, packets, Instant::now(),
@@ -451,7 +472,15 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
             }
         };
         for effect in effects {
-            if let Err(e) = perform(daemon, aacp.session_mut(), effect, &mut observer).await {
+            if let Err(e) = perform(
+                daemon,
+                aacp.session_mut(),
+                effect,
+                &mut observer,
+                &mut engine,
+            )
+            .await
+            {
                 aacp.down(daemon, &mut engine, &e);
                 break;
             }
@@ -465,7 +494,15 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
         {
             log_case_completion(outcome);
             for effect in engine.cancel_update() {
-                if let Err(e) = perform(daemon, aacp.session_mut(), effect, &mut observer).await {
+                if let Err(e) = perform(
+                    daemon,
+                    aacp.session_mut(),
+                    effect,
+                    &mut observer,
+                    &mut engine,
+                )
+                .await
+                {
                     aacp.down(daemon, &mut engine, &e);
                     break;
                 }
@@ -496,6 +533,10 @@ fn handle_packets(
         tracing::debug!(?packet, "rx");
         observer.received(&packet);
         if let Some(bridge) = bridge.as_deref_mut() {
+            if bridge.rejects_gatt_hold(&packet) {
+                bridge.discard_stale(&mut effects);
+                effects.extend(cancel_update(engine, None, Some(bridge), now));
+            }
             let frames = bridge.receive(&packet, || engine.next_case_message_id(now));
             bridge.discard_stale(&mut effects);
             effects.extend(frames.into_iter().map(Effect::Send));
@@ -590,10 +631,10 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
 }
 
 /// The next datagram's packets.
-async fn receive(session: &mut Session) -> anyhow::Result<Vec<Packet>> {
-    match session.stream.recv(&mut session.buf).await? {
+async fn receive(stream: &bluer::l2cap::SeqPacket, buf: &mut [u8]) -> anyhow::Result<Vec<Packet>> {
+    match stream.recv(buf).await? {
         0 => anyhow::bail!("AirPods closed the connection"),
-        len => Ok(parse_datagram(&session.buf[..len])),
+        len => Ok(parse_datagram(&buf[..len])),
     }
 }
 
@@ -603,6 +644,7 @@ async fn perform(
     session: Option<&mut Session>,
     effect: Effect,
     observer: &mut rose_trace::Observer,
+    engine: &mut Engine,
 ) -> anyhow::Result<()> {
     let pods = session.as_deref().map(|session| session.device.address());
     match effect {
@@ -618,6 +660,9 @@ async fn perform(
                 }
                 observer.sent(&bytes);
                 if let Some(bridge) = &mut session.rap {
+                    if let Some(message) = rose_trace::sent_uarp(&bytes) {
+                        engine.case_message_sent(message);
+                    }
                     bridge.sent(&bytes);
                 }
             }

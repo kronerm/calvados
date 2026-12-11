@@ -237,11 +237,27 @@ the Bluetooth link open across lid closure. Calvados never stages this
 temporary offer and retires it after about 30 minutes. Start with both
 earbuds seated, USB-C power connected and the lid open. When Calvados
 reports that the earbud hold is ready, close the lid.
-The daemon waits for both the primary role and a model from AACP Device
-Information (`0x1D`) on the current connection. The two reports may arrive
-in either order. The supported primary models are A3063, A3064 and A3065.
-If the role switches to the other bud, its model must be reported before a
-new hold can start. The log gives the reason when the daemon is waiting.
+
+The AACP role report (`0x08`) identifies the active side. The primary
+normally also supplies its model in Device Information (`0x1D`). If that
+message is missing, the case update command reads Model Number (`2A24`)
+and Firmware Revision (`2A26`) from the paired BlueZ device's primary
+Device Information Service (`180A`). It calls `ReadValue` on both
+characteristics. A3063, A3064 and A3065 all use the A3064 earbud image.
+
+GATT identifies the paired product. To check the active primary separately,
+the daemon asks it for UARP information tag 5 on AACP. Its major and minor
+version must match the packed GATT revision. A fresh AACP firmware string,
+when present, must also agree with the full GATT revision. A downstream
+case reply, a cached firmware version or a missing characteristic cannot
+authorize an offer. The log identifies the successful fallback as
+`GATT DIS + primary UARP`. A role change or reconnect requires new evidence.
+
+Calvados observed these DIS characteristics on [a Pro 2 USB-C pair](firmware.md#gatt).
+The Pro 3 fallback was tested offline with simulated DIS reads. The test
+pairs a virtual A3065 running 8B41 with an A3122 running 8A357 and reaches
+the stock 9B47 case offer without injecting a `0x1D` packet. Which values
+physical A3065 earbuds expose, and which side serves DIS, remain unverified.
 
 A3065 uses the [same earbud image as A3064](uarp.md#airpods-pro-3-on-linux), so it can be offered
 the same bounded hold. The A3065 path has been exercised offline with a
