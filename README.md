@@ -299,6 +299,9 @@ USB port of the same PC, Linux later enumerated the Charging Case HID device
   advertisement, and the Android approach (both Bluetooth stack hooks).
 - [openulla]: the firmware's AAP framing and command table.
 - [uarp-dump], [ftab-dump], [linden/uarp]: the firmware's container formats.
+- [AppleDB] archived the build records used to locate older Apple packages.
+- [apple-compressions] supplied the LZBitmapFast2 decoder used to verify
+  the firmware notes on CTAB.
 - [Tabler Icons] (MIT): the icons.
 
 [LibrePods]: https://github.com/librepods-org/librepods
@@ -306,6 +309,8 @@ USB port of the same PC, Linux later enumerated the Charging Case HID device
 [uarp-dump]: https://github.com/19h/uarp-dump
 [ftab-dump]: https://github.com/19h/ftab-dump
 [linden/uarp]: https://github.com/linden/uarp
+[AppleDB]: https://github.com/littlebyteorg/appledb
+[apple-compressions]: https://github.com/retrowave3/apple-compressions
 [Tabler Icons]: https://tabler.io/icons
 
 The firmware research: [`docs/firmware.md`](docs/firmware.md).

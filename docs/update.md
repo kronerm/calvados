@@ -108,7 +108,9 @@ installed by the case; Nov 14 over AACP, installed by the case: 9.1.47 running a
   and ships in the package; a host sends the file as it is, no call to Apple's signing server.
 - SuperBinary metadata: FTAB has only `0xCCD28107` (SHA-256 57b3289f…22a3) and `0xCCD28112` =
   1, no "Personalization Required". CTAB carries the same digest, `0xCCD28119` = 0x773000
-  (FTAB's size) and a 16 KiB chunk table `0xCCD28113` (Inferred: a compressed FTAB). Only
+  (FTAB's size) and a 16 KiB chunk table `0xCCD28113`. Decoding this A3048
+  9A348 CTAB reproduced FTAB byte for byte
+  ([chunk format and verification](firmware-packages.md#reconstructing-ftab-from-ctab)). Only
   **R1FW** has `0x88B29100` = 1 (Personalization Required), `0x88B29103` = "Rap" and two
   `0x88B29110` measurements (rkos/"RTKitOS", sbd1/"SoftwareBinaryDsp1", SHA-384).
 - R1FW is the case's UWB firmware (uwb_power.c, uwbsec.c, rmac.c, AoA_lookup_tbl.c; bver
