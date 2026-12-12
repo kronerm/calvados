@@ -29,7 +29,7 @@ are a tap away.
 
 | | Minimum | Tested with |
 |---|---|---|
-| AirPods | AirPods Pro 2 (other AACP AirPods may work) | AirPods Pro 2 (USB-C) |
+| AirPods | AirPods Pro 2 (other AACP AirPods may work) | AirPods Pro 2 (USB-C), plus [earbud firmware updates](#updating-the-airpods-firmware) on Pro 3 |
 | Android | 12, with an Xposed framework on libxposed API 101 ([Vector] 2.1+) | 16 and 17 (Pixel 9) |
 | BlueZ | 5.60 | 5.87 |
 | PipeWire | 0.3 | 1.6.8 |
@@ -163,32 +163,49 @@ calvados firmware status|update|cancel
 
 When Apple has newer firmware, the panel and the notification say so and
 offer **Update**.
+Calvados reads the image named in Apple's ZIP and checks the earbud firmware
+table against its embedded SHA-256 digest before offering it.
 
 1. Put both buds in the case, plug it in, keep the lid open. Your other
    calvados devices can stay connected; turn off Bluetooth on any iPhone
    or Mac nearby.
 2. Tap **Update** (or `calvados firmware update`). It downloads the
-   firmware from Apple and sends it: about 5 minutes, until it says
-   "Staged: close the lid".
+   firmware from Apple and transfers it over Bluetooth. Wait for
+   "Staged: close the lid". The Pro 3 transfer from 8B34 to 9B47 took
+   6 min 10 s in one Linux run.
 3. Close the lid and leave the case plugged in for about 30 minutes: the
    case installs it on both buds.
-4. Open the lid; the new version shows once they're connected.
+4. Open the lid and reconnect. If the display still says "Staged" and two
+   hosts are connected, disconnect the other host briefly. Calvados can
+   then read the running version from the earbuds. While either host
+   reports a staged update, leave the case to finish installing it.
+   If the old version still appears, reconnect after charging with the lid
+   closed. Calvados checks once per settled connection. `cancel` can withdraw
+   an active transfer but cannot undo staging.
 
-If it fails, the line says why; close and reopen the case and try again.
-The AirPods talk updates with one device at a time: calvados leaves that
-alone while another device is connected, but an Apple device may not. If
-they don't answer, disconnect it and retry. Your other calvados device
-shows the progress meanwhile.
+If the transfer fails before staging, check the reported reason. The
+AirPods talk to one updater at a time. If they stop answering, disconnect
+other hosts, close and reopen the case, then retry. A second Calvados
+device can follow the progress.
 
-**How safe is it?** The AirPods only accept Apple-signed firmware newer
-than what they run, and install it themselves, as they do from an iPhone.
-It was done from Linux (9.0.348 to 9.1.47); the phone runs the same code.
-Still, if an update goes wrong, only Apple can fix it.
+**How safe is it?** Calvados checks for a newer earbud release before
+offering it. The AirPods verify and install the firmware themselves.
+Linux updates have been verified on AirPods Pro 2 (USB-C) from 9A348 to
+9B47 and on AirPods Pro 3 (A3063 primary) from 8B34 to 9B47. The Android
+app uses the same update engine. See the [hardware results](docs/uarp.md#observed-on-real-pods).
+A failed update may leave the device unusable and require service.
 
-**The case isn't updated.** Its firmware is in the same package but is
-never offered. A case on firmware before 9.0 can be updated only by an
-iPhone or Mac that has the AirPods in Find My; from 9.0 on it can be
-reached through the buds, which calvados doesn't do yet. To see the
+**AirPods Pro 3 earbuds.** Calvados looks up firmware in Apple's A3064
+catalog when the primary reports A3063, A3064 or A3065. For A3065, only
+the catalog lookup and package validation have been tested, offline with
+the original 9B47 archive. A transfer and installation on A3065 hardware
+remain unverified. The A3122 charging case has a separate package.
+
+**The case isn't updated.** On AirPods Pro 2 (USB-C), the earbud package
+also contains case firmware.
+Calvados offers the earbud image only. A case on firmware before 9.0 can
+be updated only by an iPhone or Mac that has the AirPods in Find My. From
+9.0 on it can be reached through the buds, which calvados doesn't do yet. To see the
 case's version, plug it into a computer: `lsusb -v -d 05ac:139e | grep
 bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 (7.1 to 8.1).

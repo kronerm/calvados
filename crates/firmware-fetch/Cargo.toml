@@ -10,8 +10,11 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
+hex = "0.4"
 plist = { version = "1.10", default-features = false }
 protocol = { path = "../protocol" }
+sha2 = "0.10"
+tempfile = "3"
 tracing = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
 # The firmware asset; pure Rust inflate.

@@ -173,15 +173,18 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   `7.1.21` when exact, else `7.1 (6663)`, else the raw string. The catalog
   side is `firmware-fetch`'s `catalog`: `url`, `models` (a product's models,
   served one first: AirPods Pro 2 USB-C asks A3048, the case A2968, then
-  A3047, which gets a 403; an unknown model only itself) and `parse` (the
+  A3047, which gets a 403. Pro 3 buds A3063/A3064 ask A3064 first.
+  A3065 asks only A3064. Unknown models ask only for themselves) and
+  `parse` (the
   `plist` crate; the newest of `Assets`: `FirmwareVersionMajor`/`Minor`/
-  `Release`, `Build`).
+  `Release`, `Build`). A3064 encodes 9.1 as 91; the matching build train
+  supplies the release number. Its A3122 case has a separate catalog.
 - `uarp.rs` — UARP as a controller (docs/uarp.md), carried in AACP as
   opcode 0x4F (`[len 2 LE]` + one whole message, ≤ 1007 bytes, no fragment
   header; `Packet::Uarp`; Apple hosts' route, the pods' transport 0xd).
   Messages are `[type 2] [len 2] [id 2]`, big-endian. Out (`Message`): Sync,
-  version discovery proposing 6, the buds' and the case's cap (the case
-  takes offers only at 6), the offer 0x05, data response 0x07, rescind
+  version discovery proposing 6 (Pro 2 case offers require 6 on 9A348,
+  A3122 answered 5 on 8B34), the offer 0x05, data response 0x07, rescind
   0x0C, the acks 0x0F and 0x18, the downstream relay 0x1B (`[id 2]` + a
   whole message), and the running-version query (tag 5: `[status 2] [tag 4]
   [len 4]`, four u32). In (`Received`): 0x04 as `RunningVersion`, 0x06,
@@ -259,7 +262,7 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   (`Engine::release_known`, `identify`; see `firmware.rs`), and a settled
   session asks it over UARP (`VersionQuery`) only when no 0x1D came and
   it's unknown (`Engine::firmware_known`, in memory), or when its staged
-  update waits for the new version, and only while it's the sole host
+  update waits for the new version on a new transport. Ask only as the sole host
   connected (`DeviceState::sole_host`; re-checked on every packet, so once
   the other leaves); the answer goes through `running_firmware`. A host
   that identified the version tells its peers (`News::Firmware`), since a
@@ -273,15 +276,14 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   metrics) go unanswered; nothing is solicited. **Never offer the pods an
   asset tagged `MTIC`, `LOGS` or `CRSH`**: that path aborts them [rkof
   0xbcd82, 0xbcdca].
-- `prepare_update(release)` refuses with a `Refusal` (not connected, no
-  release, already running, another host's update running, or
-  `update::check`'s). An actionable refusal (not connected, not in the
-  case, version unknown) becomes the status, `Failed(Refused)`, unless an
-  update runs, and isn't told to peers. Otherwise → `Downloading`; the
-  platform fetches and hands `package(Option<Package>)`, checked again (the
-  release's version, the preconditions), then offered once settled. A done
-  or failed update is dropped at the next session, so the firmware line
-  shows again.
+- `prepare_update(release, goal)` refuses a second request while an update
+  runs or waits for installation. Otherwise it checks the connection,
+  release, peer updates and `update::check`. An actionable refusal is shown
+  locally. On success, `PreparedUpdate` gives the platform the release to
+  fetch, its download ID and the effects to publish. The platform returns
+  that ID with the package or the download error. The engine ignores stale
+  completions and checks the package version and current device state
+  before offering it. A done or failed update is dropped at the next session.
 - The update survives a session drop with the same pods (`disconnected`
   takes it down, the next settled session offers it again) and waits out a
   primary change the same way. `cancel_update` rescinds.
@@ -351,9 +353,11 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   (Nov 13: 92 s with only SDP and AACP). Also the update's I/O through
   `firmware-fetch`, as on Linux: the catalog checked once a day per product
   (`Catalog::due`), the package fetched on `UPDATE_FIRMWARE`, each on a
-  thread posting `Event::Catalog` / `Event::Package`; the package cached as
-  `<build>.uarp` in `getCacheDir`. Hence `INTERNET`, the app's only network
-  use.
+  thread replying to the service loop that started it. Its weak sender
+  expires when the service stops. Within that loop, a package result carries
+  the download ID so a cancelled request cannot finish a later update. The
+  verified ZIP is cached in `getCacheDir` by catalog SHA-256, as on Linux.
+  This is the app's only use of `INTERNET`.
 - `link.rs` — the AACP L2CAP socket (connect / send / read thread),
   through a hidden `BluetoothSocket` constructor by reflection, trying each
   known argument order (Android 17 takes the `BluetoothAdapter` first).
@@ -464,12 +468,15 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   trying `catalog::models` in order until one answers) is checked once a
   day per product, in memory (ureq: rustls, ring, bundled roots); the
   result returns as `Input::Catalog` (a failed check keeps the last
-  answer). The package: the release's zip (`__BaseURL` + `__RelativePath`),
-  `AssetData/Firmware.acsw/firmware.uarp` read with `zip` (pure Rust
-  inflate), checked (`Package::parse`, the release's version) and cached as
-  `$XDG_CACHE_HOME/calvados/<build>.uarp` (written aside, renamed), reused
-  while it checks out; `Input::Package`. D-Bus: `Firmware` (`7.1.21`, or
-  `7.1 (6663)` without UARP), `LatestFirmware` (`9.0.348 (9A348)`, empty
+  answer). When the catalog supplies `_Measurement-SHA256`, verify the ZIP
+  before extraction and on each cache hit. Its cache path is
+  `$XDG_CACHE_HOME/calvados/<sha256>.zip`; without a catalog digest, fetch
+  fresh. Read the build with a 4 KiB HTTP range cache scoped to one ZIP.
+  For extraction, follow `FirmwareBundle` and `FirmwareImageFile` from the
+  plists. Only missing declarations use the legacy defaults `Firmware.acsw`
+  and `firmware.uarp`. Check the SuperBinary and its version, then send
+  `Input::Package` with the ID from the request that started the fetch. D-Bus: `Firmware`
+  (`7.1.21`, or `7.1 (6663)` without UARP), `LatestFirmware` (`9.0.348 (9A348)`, empty
   until checked), `FirmwareUpdate`, `StartUpdate` (fails with the
   refusal's text; the package is fetched after it returns), `CancelUpdate`,
   `TryProbeCase`, `Update` (`(state, percent, detail)`) and `PeerUpdate`
