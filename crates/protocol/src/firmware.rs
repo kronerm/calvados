@@ -186,8 +186,10 @@ pub struct Release {
     pub version: ExactVersion,
     /// E.g. `9A348`.
     pub build: String,
-    /// The asset's zip (`AssetData/Firmware.acsw/firmware.uarp` inside).
+    /// Download URL of the MobileAsset ZIP containing the firmware image.
     pub package: Option<String>,
+    /// Apple catalog measurement of the complete ZIP, when supplied.
+    pub archive_sha256: Option<[u8; 32]>,
     /// From the package's `version.plist`, when it could be read.
     pub id: Option<BuildId>,
 }
@@ -237,6 +239,7 @@ mod tests {
             version: "7.1.22".parse().unwrap(),
             build: "7B22".into(),
             package: None,
+            archive_sha256: None,
             id: None,
         };
         let mut running = Firmware {
@@ -257,6 +260,7 @@ mod tests {
             version: "9.1.47".parse().unwrap(),
             build: "9B47".into(),
             package: None,
+            archive_sha256: None,
             id: Some(BuildId::new("3431046004000000", "29")),
         };
         let running = |raw: &str| Firmware {

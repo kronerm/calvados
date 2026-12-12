@@ -2,9 +2,10 @@
 //! checked [`Package`] and serves what the primary bud asks for until it
 //! reports the image staged; [`check`] says whether to start at all.
 //!
-//! Never an apply: with both buds in the case, the case copies the staged
-//! image to the other bud and applies both once the lid is closed (~30
-//! minutes; docs/sibling-and-case.md). [`crate::uarp`] has no message for it.
+//! The earbud updater stops at staging. With both buds docked and the lid
+//! closed, the case copies the image to the other bud and installs both
+//! (docs/sibling-and-case.md). Only the separate A3122 case transfer uses
+//! [`crate::uarp::case_apply`].
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -25,11 +26,16 @@ pub(crate) const WATCHDOG: Duration = Duration::from_secs(60);
 /// their UARP (one per link, the first to send any).
 const OFFER_ANSWER: Duration = Duration::from_secs(10);
 
-/// A case probe serves this much of `FTAB` at most, so it never stages.
+/// A case probe or relay hold serves this much of `FTAB` at most, so it
+/// cannot stage an earbud image.
 const PROBE_CAP: u32 = 10;
 
 /// A case probe ends by this long after it started, if not before.
 const PROBE_LIMIT: Duration = Duration::from_secs(3 * 60);
+
+/// An explicit case relay has longer to complete the separate case update.
+/// The parent offer is withdrawn at this limit even if the caller disappears.
+const CASE_RELAY_LIMIT: Duration = Duration::from_secs(30 * 60);
 
 /// How long a dropped transport may stay down before giving up.
 const INTERRUPTED_WAIT: Duration = Duration::from_secs(5 * 60);
@@ -43,11 +49,13 @@ const DROPS: u8 = 3;
 pub enum Goal {
     /// Stage the image, for the case to install.
     Install,
-    /// Only hold the pods across a lid close, so the case tunnels through
-    /// the primary and can be asked its version (docs/case.md): never
-    /// staged (at most [`PROBE_CAP`] % served), withdrawn by
-    /// [`PROBE_LIMIT`] or once the case answered.
+    /// Keep the primary connected while the case reports its version
+    /// (docs/case.md). Serve at most 10% of FTAB and withdraw the offer
+    /// on the case reply or after three minutes, whichever comes first.
     ProbeCase,
+    /// Keep the primary linked while a separately managed case transfer runs.
+    /// The same 10% FTAB cap prevents staging the earbud offer.
+    HoldCaseRelay,
 }
 
 /// Where an update stands, local or a peer's.
@@ -77,7 +85,7 @@ pub enum UpdateStatus {
 }
 
 impl UpdateStatus {
-    /// Not ended yet: [`Self::Staged`] is up to the case.
+    /// The host can still cancel this operation.
     pub fn is_active(self) -> bool {
         matches!(
             self,
@@ -87,6 +95,11 @@ impl UpdateStatus {
                 | Self::Transferring { .. }
                 | Self::Interrupted { .. }
         )
+    }
+
+    /// A new operation must wait for this host or the case to finish.
+    pub fn is_pending(self) -> bool {
+        !matches!(self, Self::Done(_) | Self::Failed(_))
     }
 
     /// As D-Bus and `calvados watch` name it.
@@ -131,14 +144,14 @@ pub enum Failure {
     Refused(Refusal),
     /// The pods' processing notification, with its reason.
     Rejected(Rejection, u8),
-    /// Nothing asked for within [`WATCHDOG`] of the offer.
+    /// The transfer watchdog expired before the first data request.
     NotStarted,
-    /// No request for [`WATCHDOG`] mid-transfer.
+    /// The transfer watchdog expired between data requests.
     Stalled,
     /// The transport kept dropping, or stayed down.
     Lost,
     Cancelled,
-    /// Nothing at all came back within [`OFFER_ANSWER`] of the offer.
+    /// The offer timed out without a reply.
     NoAnswer,
     /// A case probe ran out of time without the case coming through.
     NoCase,
@@ -189,6 +202,8 @@ pub enum Refusal {
     VersionUnknown,
     /// They run it already, or newer (the pods refuse downgrades anyway).
     NotNewer,
+    /// The selected peer is not a supported AirPods Pro 3 earbud.
+    WrongModel,
 }
 
 impl Refusal {
@@ -213,6 +228,7 @@ impl fmt::Display for Refusal {
             Self::NotInCase => "put both AirPods in the case, and keep the lid open",
             Self::VersionUnknown => "the AirPods' firmware version isn't known yet",
             Self::NotNewer => "the AirPods already run this firmware or a newer one",
+            Self::WrongModel => "the selected AirPods are not Pro 3",
         })
     }
 }
@@ -287,6 +303,8 @@ pub struct Updater {
     limit: Option<Instant>,
     /// A probe withholds data now.
     holding: bool,
+    /// The current transport echoed this offer (separate from data pulls).
+    offer_acked: bool,
     phase: Phase,
     transport: Transport,
     next_id: u16,
@@ -303,12 +321,17 @@ pub struct Updater {
 impl Updater {
     pub fn new(package: Package, goal: Goal, now: Instant) -> Self {
         tracing::info!(version = %package.version(), ?goal, "firmware update: starting");
-        let limit = matches!(goal, Goal::ProbeCase).then_some(now + PROBE_LIMIT);
+        let limit = match goal {
+            Goal::ProbeCase => Some(now + PROBE_LIMIT),
+            Goal::HoldCaseRelay => Some(now + CASE_RELAY_LIMIT),
+            Goal::Install => None,
+        };
         Self {
             package,
             goal,
             limit,
             holding: false,
+            offer_acked: false,
             phase: Phase::Offered,
             transport: Transport::Opening,
             next_id: 1,
@@ -325,6 +348,15 @@ impl Updater {
 
     pub fn goal(&self) -> Goal {
         self.goal
+    }
+
+    /// The earbud has asked up to the cap, and its offer is still active.
+    pub fn case_relay_hold_ready(&self) -> bool {
+        self.goal == Goal::HoldCaseRelay
+            && self.holding
+            && self.offer_acked
+            && matches!(self.phase, Phase::Deferred | Phase::Transferring)
+            && matches!(self.transport, Transport::Up)
     }
 
     /// The watchdog's next deadline, never past a probe's end; held data
@@ -375,6 +407,7 @@ impl Updater {
         );
         self.change(|updater| {
             updater.transport = Transport::Up;
+            updater.offer_acked = false;
             updater.next_id = 1;
             updater.watch(now + WATCHDOG);
             updater.answer_by = Some(now + OFFER_ANSWER);
@@ -389,8 +422,8 @@ impl Updater {
         })
     }
 
-    /// UARP may not be sent any more (the session dropped, the primary
-    /// changes): wait for it, a few times.
+    /// The session dropped or the primary changed. Retire a case relay hold;
+    /// ordinary updates can resume when UARP becomes available again.
     pub fn down(&mut self, now: Instant) -> Vec<Output> {
         if !self.status().is_active() {
             self.transport = Transport::Lost;
@@ -400,7 +433,9 @@ impl Updater {
         self.change(|updater| {
             updater.drops += 1;
             updater.transport = Transport::Lost;
-            match updater.drops > DROPS {
+            // A relay hold belongs to one primary. The case controller checks
+            // the next primary's identity before creating a new hold.
+            match updater.goal == Goal::HoldCaseRelay || updater.drops > DROPS {
                 true => updater.phase = Phase::Failed(Failure::Lost),
                 false => updater.deadline = now + INTERRUPTED_WAIT,
             }
@@ -427,6 +462,7 @@ impl Updater {
         match received {
             Received::OfferAck { asset: ASSET } => {
                 tracing::info!("firmware update: offer acknowledged");
+                self.offer_acked = true;
                 if let Phase::Offered = self.phase {
                     self.phase = Phase::Deferred;
                 }
@@ -441,14 +477,27 @@ impl Updater {
                 let ack = self.encode(Message::ProcessingAck { asset, flags });
                 let outcome = Processing::of(flags);
                 tracing::info!(asset, ?outcome, "firmware update: processing notification");
+                let unexpected_stage = self.goal == Goal::HoldCaseRelay
+                    && asset == ASSET
+                    && active
+                    && matches!(outcome, Processing::Staged);
                 self.phase = match (asset, outcome, active) {
-                    (ASSET, Processing::Staged, true) => Phase::Staged,
+                    (ASSET, Processing::Staged, true) if self.goal != Goal::HoldCaseRelay => {
+                        Phase::Staged
+                    }
+                    (ASSET, Processing::Staged, true) => Phase::Failed(Failure::Stalled),
                     (ASSET, Processing::Rejected(rejection, reason), true) => {
                         Phase::Failed(Failure::Rejected(rejection, reason))
                     }
                     _ => self.phase,
                 };
-                vec![ack]
+                if unexpected_stage {
+                    // This should be unreachable with the FTAB cap, but a
+                    // surprising result must not leave the bud asset offered.
+                    vec![ack, self.encode(Message::Rescind { asset: ASSET })]
+                } else {
+                    vec![ack]
+                }
             }
             other => {
                 tracing::debug!(?other, "firmware update: received");
@@ -459,14 +508,16 @@ impl Updater {
 
     /// What's asked, from the package, as much as fits a message (the
     /// pods ask on from where it ends); an unknown asset or an offset past
-    /// the end gets [`UNKNOWN_ASSET`] (the pods then abandon). A probe
-    /// leaves requests past its cap unanswered.
+    /// the end gets [`UNKNOWN_ASSET`] (the pods then abandon). Case holds
+    /// leave requests at or past their cap unanswered.
     fn serve(&mut self, asset: u16, offset: u32, length: u16, now: Instant) -> Option<Vec<u8>> {
         let ftab = self.package.ftab();
         let cap = ftab.start + (ftab.end - ftab.start) / 100 * PROBE_CAP;
-        if let (Goal::ProbeCase, ASSET, true) = (self.goal, asset, offset >= cap) {
+        // Only a real install may read the entire firmware table.
+        let capped = self.goal != Goal::Install && asset == ASSET;
+        if capped && offset >= cap {
             if !self.holding {
-                tracing::info!(offset, "case probe: holding, nothing more served");
+                tracing::info!(offset, "case relay: holding, nothing more served");
                 self.holding = true;
                 self.watch(now);
             }
@@ -474,7 +525,15 @@ impl Updater {
         }
         let id = self.take_id();
         let data = match asset {
-            ASSET => self.package.read(offset, length.min(MAX_DATA)),
+            ASSET => {
+                let length = length.min(MAX_DATA);
+                let length = if capped {
+                    length.min(u16::try_from(cap - offset).unwrap_or(u16::MAX))
+                } else {
+                    length
+                };
+                self.package.read(offset, length)
+            }
             _ => None,
         };
         let Some(data) = data else {
@@ -498,6 +557,9 @@ impl Updater {
         if ftab.contains(&offset) {
             let served = u32::try_from(data.len()).unwrap_or(0);
             self.position = offset + served - ftab.start;
+        }
+        if capped && offset.saturating_add(data.len() as u32) >= cap {
+            self.holding = true;
         }
         if let Phase::Offered | Phase::Deferred = self.phase {
             tracing::info!(offset, length, "firmware update: the pods started pulling");
@@ -817,7 +879,9 @@ mod tests {
         assert_eq!(kinds(&updater.received(&request(0, 0x2c), now())), [0x07]);
         let cap = ftab.start + (ftab.end - ftab.start) / 100 * PROBE_CAP;
         let below = request(cap - 4, 4);
-        assert_eq!(kinds(&updater.received(&below, now())), [0x07]);
+        assert_eq!(served(&updater.received(&below, now())).len(), 4);
+        let crossing = request(cap - 3, 100);
+        assert_eq!(served(&updater.received(&crossing, now())).len(), 3);
         // Past that, nothing; the probe holds until its end, not the watchdog.
         let later = now() + WATCHDOG / 2;
         assert_eq!(kinds(&updater.received(&request(cap, 4), later)), []);
@@ -830,6 +894,41 @@ mod tests {
         let outputs = updater.tick(now() + PROBE_LIMIT);
         assert_eq!(kinds(&outputs), [0x0c], "rescinded");
         assert_eq!(statuses(&outputs), [UpdateStatus::Failed(Failure::NoCase)]);
+    }
+
+    #[test]
+    fn case_relay_hold_never_stages_the_buds_and_outlives_the_probe() {
+        let image = Package::parse(package_bytes_with(&vec![0x42; 2_000])).unwrap();
+        let ftab = image.ftab();
+        let cap = ftab.start + (ftab.end - ftab.start) / 100 * PROBE_CAP;
+        let mut updater = Updater::new(image.bumped(), Goal::HoldCaseRelay, now());
+        assert_eq!(kinds(&updater.up(now())), [0x00, 0x01, 0x05]);
+        assert!(!updater.case_relay_hold_ready());
+
+        // A data pull without the offer echo cannot establish the lid hold.
+        let early = updater.received(&request(cap - 3, 100), now());
+        assert_eq!(served(&early).len(), 3, "a crossing pull stops at the cap");
+        assert!(!updater.case_relay_hold_ready());
+        updater.received(&offer_ack(), now());
+        assert!(updater.case_relay_hold_ready());
+        assert!(updater.received(&request(cap, 100), now()).is_empty());
+        assert_eq!(updater.next_wake(), Some(now() + CASE_RELAY_LIMIT));
+        assert!(updater.tick(now() + WATCHDOG * 2).is_empty());
+
+        // Even a surprising processing notice cannot mark the earbuds staged.
+        let unexpected = updater.received(&processing(1), now());
+        assert_eq!(kinds(&unexpected), [0x0f, 0x0c]);
+        assert_eq!(
+            statuses(&unexpected),
+            [UpdateStatus::Failed(Failure::Stalled)]
+        );
+        assert!(!updater.case_relay_hold_ready());
+
+        let mut updater = Updater::new(package().bumped(), Goal::HoldCaseRelay, now());
+        updater.up(now());
+        updater.received(&offer_ack(), now());
+        assert_eq!(kinds(&updater.cancel()), [0x0c]);
+        assert_eq!(updater.status(), UpdateStatus::Failed(Failure::Cancelled));
     }
 
     #[test]
@@ -966,6 +1065,7 @@ mod tests {
             version,
             build: "9A348".into(),
             package: None,
+            archive_sha256: None,
             id: None,
         };
         let ready = state(EarStatus::InCase, ChargingStatus::Charging, OLD);

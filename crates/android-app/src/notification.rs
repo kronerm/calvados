@@ -139,13 +139,11 @@ impl UpdateAction {
         newer: bool,
         connected: bool,
     ) -> Option<Self> {
-        let busy =
-            |status: UpdateStatus| status.is_active() || matches!(status, UpdateStatus::Staged);
         match own {
             Some(status) if status.is_active() => Some(Self::Cancel),
             _ if !connected || !newer => None,
-            Some(status) if busy(status) => None,
-            _ if peer.is_some_and(|peer| busy(peer.status)) => None,
+            Some(status) if status.is_pending() => None,
+            _ if peer.is_some_and(|peer| peer.status.is_pending()) => None,
             _ => Some(Self::Start),
         }
     }
@@ -727,6 +725,7 @@ mod tests {
             version: "9.0.348".parse().unwrap(),
             build: "9A348".into(),
             package: None,
+            archive_sha256: None,
             id: None,
         };
         let peer = PeerUpdate {

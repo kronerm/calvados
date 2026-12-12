@@ -1,9 +1,12 @@
 //! UARP, Apple's firmware update protocol (docs/uarp.md), as a controller,
 //! carried inside AACP (opcode 0x4F, as Apple hosts do): the messages
 //! calvados sends and understands, their frames, and the running-version
-//! query. The update itself is [`crate::update`]. There is no apply request
-//! (0x0A) here, by design: the case applies a staged image once the lid
-//! closes.
+//! query. The update itself is [`crate::update`]. The explicit case apply
+//! request is only exposed through [`case_apply`] after a complete transfer.
+
+pub mod case_apply;
+pub mod case_relay;
+pub mod case_transfer;
 
 use nom::IResult;
 use nom::Parser as _;
@@ -17,9 +20,10 @@ pub const OPCODE: u16 = 0x4F;
 /// The longest message one frame carries [rkof 0x6d6d0].
 pub(crate) const MAX_MESSAGE: usize = 1007;
 
-/// The protocol version proposed: 9A348's buds and case both cap it at 6
-/// (7B21 answered 4), and the case takes an offer only at 6 (docs/case.md);
-/// below 5 the bud would also want each relayed message acked.
+/// Propose 6. The Pro 2 case on 9A348
+/// takes offers only at 6 (docs/case.md). On Pro 3 the A3064 primary
+/// negotiated 6 and the A3122 case on 8B34 answered 5 (docs/uarp.md).
+/// Below 5 the bud would also want each relayed message acknowledged.
 const PROTOCOL_VERSION: u16 = 6;
 
 /// The case's downstream id, behind the primary bud (the other bud is 2).
@@ -34,7 +38,7 @@ const DATA_RESPONSE_FIELDS: usize = 12;
 /// The most data one response carries.
 pub(crate) const MAX_DATA: u16 = (MAX_MESSAGE - HEADER_LEN - DATA_RESPONSE_FIELDS) as u16;
 
-/// The types sent. Apply (0x0A) is deliberately missing.
+/// The types sent.
 #[derive(Debug, Clone, Copy)]
 #[repr(u16)]
 enum Sent {
@@ -42,9 +46,14 @@ enum Sent {
     VersionDiscovery = 0x01,
     InformationRequest = 0x03,
     AssetAvailable = 0x05,
+    DataRequest = 0x06,
     DataResponse = 0x07,
+    Processing = 0x09,
+    ApplyStaged = 0x0A,
     Rescind = 0x0C,
+    AssetAvailableAck = 0x0D,
     ProcessingAck = 0x0F,
+    RescindAck = 0x10,
     DownstreamAddedAck = 0x18,
     DownstreamRelay = 0x1B,
 }
@@ -53,6 +62,7 @@ enum Sent {
 #[derive(Debug, Clone, Copy, num_enum::TryFromPrimitive)]
 #[repr(u16)]
 enum ReceivedType {
+    VersionResponse = 0x02,
     InformationResponse = 0x04,
     DataRequest = 0x06,
     Processing = 0x09,
@@ -72,7 +82,7 @@ pub(crate) const UNKNOWN_ASSET: u16 = 0x11;
 #[derive(Debug, Clone, Copy)]
 pub enum Message<'a> {
     Sync,
-    /// The protocol version we propose; see [`PROTOCOL_VERSION`].
+    /// Propose a UARP version. Each endpoint negotiates its own version.
     VersionDiscovery,
     /// Asset Available: a SuperBinary (tag 0, flags 1).
     Offer {
@@ -97,6 +107,8 @@ pub enum Message<'a> {
         asset: u16,
         flags: u16,
     },
+    /// Ask an already staged accessory to apply its assets.
+    ApplyStaged,
     DownstreamAddedAck {
         id: u16,
     },
@@ -157,6 +169,7 @@ impl Message<'_> {
             Self::ProcessingAck { asset, flags } => {
                 (Sent::ProcessingAck, [be16(asset), be16(flags)].concat())
             }
+            Self::ApplyStaged => (Sent::ApplyStaged, Vec::new()),
             Self::DownstreamAddedAck { id } => {
                 (Sent::DownstreamAddedAck, [be16(0), be16(id)].concat())
             }
@@ -203,6 +216,8 @@ pub(crate) fn parse_frame(body: &[u8]) -> IResult<&[u8], Vec<u8>> {
 #[derive(Debug, Clone, Copy)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
 pub enum Received<'a> {
+    /// A discovery reply from this endpoint; the version is meaningful on success.
+    VersionResponse { status: u16, version: u16 },
     /// The offer acknowledged (every field echoed).
     OfferAck { asset: u16 },
     /// Asset Data Request: serve `length` bytes at `offset`.
@@ -220,7 +235,7 @@ pub enum Received<'a> {
     Relayed { downstream: u16, message: &'a [u8] },
     /// The answer to [`running_version_query`].
     RunningVersion(ExactVersion),
-    /// Sync, version discovery's answer, a rescind's ack, another
+    /// Sync, a rescind's ack, another
     /// information response, or a type nobody here needs.
     Other { kind: u16 },
 }
@@ -287,6 +302,10 @@ impl<'a> Received<'a> {
             return Some(Self::Other { kind });
         };
         Some(match known {
+            ReceivedType::VersionResponse => Self::VersionResponse {
+                status: be16(0)?,
+                version: be16(2)?,
+            },
             ReceivedType::AssetAvailableAck => Self::OfferAck { asset: be16(6)? },
             ReceivedType::DataRequest => Self::DataRequest {
                 asset: be16(0)?,
@@ -319,6 +338,15 @@ impl<'a> Received<'a> {
     }
 }
 
+/// A complete successful information response carrying tag 5's four words.
+pub fn active_version_reply(message: &[u8]) -> Option<ExactVersion> {
+    let [0, 4, 0, 26, _, _, 0, 0, 0, 0, 0, 5, 0, 0, 0, 16, value @ ..] = message else {
+        return None;
+    };
+    let value: &[u8; 16] = value.try_into().ok()?;
+    Some(ExactVersion::from_be_bytes(value.first_chunk()?))
+}
+
 /// The messages asking for the running firmware, in order: Sync, version
 /// discovery, the information request.
 pub fn running_version_query() -> [Vec<u8>; 3] {
@@ -327,6 +355,11 @@ pub fn running_version_query() -> [Vec<u8>; 3] {
         Message::VersionDiscovery.encode(2),
         message(Sent::InformationRequest, 3, &RUNNING_FIRMWARE.to_be_bytes()),
     ]
+}
+
+/// Model name (tag 2), sent after downstream discovery messages 1 through 3.
+pub(crate) fn case_model_query() -> Vec<u8> {
+    message(Sent::InformationRequest, 4, &2u32.to_be_bytes())
 }
 
 #[cfg(test)]
@@ -436,7 +469,10 @@ mod tests {
         );
         assert_eq!(
             parse("00020004000100000004"),
-            Some(Received::Other { kind: 2 })
+            Some(Received::VersionResponse {
+                status: 0,
+                version: 4
+            })
         );
         // The ack echoes the offer: the asset id after tag and flags.
         let ack = Message::Offer {

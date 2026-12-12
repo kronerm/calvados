@@ -77,25 +77,141 @@ case: [sibling-and-case.md](sibling-and-case.md), [case.md](case.md).
   at 12:10: the next session's query read 9.1.47 (0x1D
   `91.3431046004000000.29`), `Done`.
 
+### AirPods Pro 3 on Linux
+
+On an A3063 primary running 8B34, both GATT and AACP returned UARP
+protocol 5 and running version `8.1.34.0` (information tag 5). With both
+buds in the open, USB-powered case and Linux as the only connected host,
+the A3064 9B47 package went from the first data request to `Staged` in
+6 min 10 s over AACP. After about 30 minutes with the lid closed and the
+case charging, Calvados reported `updated to 9.1.47`. An independent GATT
+read returned protocol 6 and `9.1.47.0` for the running firmware (tag 5).
+Tag 6 still returned `8.1.34.0` in that session. No case image was offered.
+
+The A3064 catalog lists the firmware as `91.3431000029700000.0`. Its
+build label `9B47` supplies the release number; the SuperBinary header
+confirms `9.1.47`. Apple's A3122 case archive also says 9B47 and contains
+a different SuperBinary. Both manifests name `AirPods3,4`, so the build
+label and product type alone cannot distinguish the two downloads.
+
+For A3065, CoreUARP in macOS 26.6.1 (25G76) assigns Bluetooth product ID
+`0x2028`. Its `UARPSupportedAccessoryA3065.mobileAssetAppleModelNumber` returns
+the A3064 accessory's model number. Calvados therefore looks up the
+[A3064 earbud catalog](https://mesu.apple.com/assets/com_apple_MobileAsset_UARP_A3064/com_apple_MobileAsset_UARP_A3064.xml)
+when the primary reports A3065. The 9A348 and 9B47 earbud telemetry maps
+also name A3063 and A3065 alongside A3064. The catalog selection can be
+checked offline; a transfer and running-version readback on A3065 hardware
+are still unverified.
+
+### A3122 relay traffic (observed, 10 December 2026)
+
+In the 8B34 → 9B47 case update, the A3064 primary negotiated UARP v6.
+The host also proposed 6 to downstream endpoint 1. The A3122 answered
+with a four-byte `0x02` body, `00 00 00 05` (status 0, version 5), and
+used v5 through Apply. A fresh session later read `9.1.47.0` from case
+information tag 5. See the [case update record](a3122-case-relay.md).
+
+**Matching offers.** In an earlier session the host offered the stock image
+with inner message ID 5 while the case offered `MTIC` with inner ID 4.
+Both `0x0d` acknowledgements used inner ID 6, one in each direction.
+Each echoed the 30-byte descriptor of the opposite side's offer. Match
+that descriptor within the endpoint and direction. The primary and the
+case also both offered `MTIC` with asset ID 1 in this session. Once the
+host had read the case's metrics, it sent `0x09` and the case returned
+`0x0f`, both carrying `00 01 00 01` (asset ID 1, processing flags 1).
+Here the notification records receipt of the metrics. The firmware has
+its own processing notification.
+
+**Data ranges.** In two transfers on this case, its `0x06` requests covered
+each of `BAPP`, `NERF`, `ROSE` and `STFW` in consecutive ranges. Within
+each payload every full 4,096-byte window comprised 19 reads of 206 bytes
+and one of 182. The first `ROSE` window began at SuperBinary offset
+15,758,161, the data offset in its payload header. Use the offsets and
+lengths in the requests. In the other direction, when reading the case's
+704-byte `IM4M`, the host requested 224 bytes at offset 0. The case
+returned 206, so the next request started at 206.
+
+**Timing.** In each capture the case requested 2,028,412 stock bytes in
+9,925 reads. Every reply matched the requested slice of the 9B47
+SuperBinary. The interval from the first stock request to the last stock
+reply includes the intervening IM4M exchange. The table uses the host's
+AACP trace timestamps. The last two columns measure each incoming request
+to its logged outgoing response, before any subsequent wait for the case.
+
+| Session | Stock interval | Median | 95th percentile |
+| --- | ---: | ---: | ---: |
+| Staged without Apply | 899.16 s | 283 µs | 392 µs |
+| Apply and fresh readback | 902.93 s | 298 µs | 407 µs |
+
+In the second session those 9,925 intervals summed to 2.93 s. The logs
+cannot separate Bluetooth scheduling, the primary relay and case processing
+in the remaining time. The case selected the sizes and offsets in both runs.
+
+**Decoding case metrics.** One case `MTIC` offer (flags `0x000a`) yielded
+a 7,573-byte format-2 SuperBinary with six payloads, all tagged `MTIC`.
+Five payloads carried two metadata TLVs. Type `0x20158200` contained the
+five ASCII bytes `A3122`. Type `0x20158201` contained a big-endian u32
+event ID. Both the ID and the data length match the A3122 `TMAP` in
+Apple's [8B34 A3064 earbud archive](https://github.com/littlebyteorg/appledb/blob/main/osFiles/Bluetooth%20Headset%20Firmware/8x/8B34.json).
+The case was running 8B34 when it sent the metrics. The map specifies
+little-endian event data.
+
+| Event ID | Event name after `com.apple.Bluetooth.AccessoryCase.` | Data bytes |
+|---|---|---:|
+| `0x00050001` | `fwupdate` | 423 |
+| `0x00010000` | `findmy_daily` | 84 |
+| `0x00000000` | `nrf_platform_daily` | 64 |
+| `0x00080000` | `healthV3Metric` | 958 |
+| `0x0006000a` | `st_lifetime` | 236 |
+
+The remaining payload (second directory entry) had 25 zero metadata bytes,
+leaving its 5,374 data bytes unidentified. An explicit event-ID TLV with
+value zero, as in `nrf_platform_daily`, is a valid match. Select the map
+by model and build. The 9B47 A3122 map assigns `fwupdate` ID `0x00050002`
+and 427 bytes.
+
+In a separate session the case offered `CRSH` (flags `0x008a`). The
+8,308 bytes read via `0x07` formed a format-2 SuperBinary with one
+`CRSH` payload, 8,192 bytes at offset 116. The offer alone gives no
+date or cause for the crash.
+
 ## Calvados (controller side)
 
 `protocol::{uarp, superbinary, update}` and the engine (AGENTS.md has the
 details). Only over AACP 0x4F, and only once the session has settled and
 5 s after a connect or a primary change (the abort above).
-- Sends Sync, version discovery proposing **6** (the case takes an offer
-  only at 6), information request tag 5 (running version) while it's
+- Sends Sync, version discovery proposing **6**, information request
+  tag 5 (running version) while it's
   unknown, the offer (asset id 1, tag 0, flags 1; version, length and
   payload count from the SuperBinary header), data responses (exactly what
   is asked, cut to 989 bytes; unknown asset or offset past the end: status
   0x11), rescind (asset 1), acks 0x0F and 0x18, and the relay 0x1B to the
-  case (downstream 1). **Never 0x0A (apply), never a solicitation.**
-- The package is checked first as the pods check it (header, ranges,
-  `FTAB`'s SHA-256; §4).
+  case (downstream 1). The ordinary bud updater sends no 0x0A or solicitation.
+- The A3122 relay mode sends one 0x0A to downstream 1 in the same session,
+  only after both the case's stock asset and its device-bound Rap reply report
+  fully staged. It queues the final 0x0F before 0x0A and accepts a 0x0B
+  only after the transport has written that exact Apply request. Status 0
+  with flags 1 reports successful application. Status 0 with flags 3 means
+  a restart is needed. Other values do not confirm application.
+  Even after flags 1, read the running version on the restarted case to
+  confirm installation.
+  If the relay drops before 0x0B, the outcome is unknown and the client does
+  not retry Apply on a new session.
+- Before extraction, the host checks the full ZIP against the catalog's
+  SHA-256 when provided. The asset's `FirmwareBundle` and the bundle's
+  `FirmwareImageFile` select the image. Without naming metadata, the host
+  uses the original `Firmware.acsw/firmware.uarp` layout. It validates complete
+  40-byte payload headers, ranges, SuperBinary version and the `FTAB` digest
+  (§4). Build labels can be shared by different
+  products; only archives matching the catalog digest are reused.
 - Offer unanswered for 10 s: `NoAnswer` (another host holds the
   endpoint). No request for 60 s: rescind (`NotStarted`, `Stalled`; the
   pods have no timeout of their own). A drop: re-offer the identical
   package (resumes, update-host.md); more than 3 drops without a request
-  or 5 min down: `Lost`. Done once the running version reaches the staged.
+  or 5 min down: `Lost`. After staging, a new session reads the running
+  version once it is the sole host, even if it remembers the version from
+  before installation. The update finishes when the running version reaches
+  the target. A peer reporting `Staged` also blocks a new earbud offer.
 - `Goal::ProbeCase`: an offer only to hold the pods across a lid close so
   the case tunnels through as downstream 1 and is asked its version; at
   most 10 % of `FTAB` served, never staged, withdrawn once the case answers
@@ -171,13 +287,13 @@ message start (payload at +6).
 | 0x06 | A→C (C→A when A is the source) | Asset Data Request | +6 u16 assetID, +8 u32 offset, +12 u16 length (len≥8 on rx) | Sent by `FUN_00102eb4`: length = min(remaining, window, ep[1], 0xffff); not while paused (ep+0x38==0 → 0x1f) or asset+0x49 set. rx: reply **0x07** [rkof 0x104f1e–0x105000]. |
 | 0x07 | C→A (also A→C) | Asset Data Response | +6 u16 status, +8 u16 assetID, +10 u32 offset, +14 u16 requested, +16 u16 actual, +18 data; len≥0xc, actual+0x12 ≤ total | Built on rx of 6: status 0x11 if asset unknown or offset > size; actual = min(req, ep[0], size-offset). rx: status≠0 → abandon the asset (processing flags 4); checks offset==asset+0xfc, req==asset+0x100, actual≤req, buffer fits (else 0x41); copies, then the next request or section-complete handler [rkof 0x104986–0x104a70, 0x10587a–0x105e10]. |
 | 0x08 | C→A | Data Transfer Notification (pause/resume) | +6 u16 flags: 1 pause, 2 resume; len≥2 | Reply **0x0e** echoing flags. Pause: ep+0x38 1→0, ctx+0x48. Resume: 0→1, re-issue data requests for the ep's assets, ctx+0x50. Otherwise 0x21 [rkof 0x105022–0x1050b8, 0x1052ee]. A sends 8 as controller (strings 0x1e10b0/0x1e106f). |
-| 0x09 | A→C | Asset Processing Notification | +6 u16 assetID, +8 u16 flags | Sent by `FUN_00103e32`. Low byte (values Known, meaning Inferred): 1 fully staged [rkof 0x106b58], 2 denied [rkof 0x1069d0], 3 abandoned (0x700/0x800 when superseded) [rkof 0x106a12, 0xbdbb8], 4 corrupt (bad SuperBinary header / data error) [rkof 0x103114, 0x104a64]; the reason in the high byte. rx (controller): reply **0x0f** [rkof 0x1046a8]. |
+| 0x09 | asset receiver → source | Asset Processing Notification | +6 u16 assetID, +8 u16 flags | Sent by `FUN_00103e32`. Low byte (values Known, meaning Inferred): 1 fully staged [rkof 0x106b58], 2 denied [rkof 0x1069d0], 3 abandoned (0x700/0x800 when superseded) [rkof 0x106a12, 0xbdbb8], 4 corrupt (bad SuperBinary header / data error) [rkof 0x103114, 0x104a64]; the reason in the high byte. rx (controller): reply **0x0f** [rkof 0x1046a8]. |
 | 0x0a | C→A | Apply Staged Assets | none checked | Reply **0x0b**: +6 status (cb result, 0xe if none), +8 flags [rkof 0x105004, 0x1053c6]. §4. |
 | 0x0b | A→C | Apply Response | +6 status, +8 flags; len≥4 | rx: ctx+0x64 (unset) [rkof 0x104542] |
 | 0x0c | C→A | Asset Rescinded | +6 u16 assetID (0xFFFF = all); len≥2 | Reply **0x10** echo. Marks asset(s) rescinded (+0x48), asset+0x80 cb; ctx+0xa8 if all & none [rkof 0x10463c–0x1046a6, 0x1055e8]. |
-| 0x0d | A→C | Asset Available Ack | echo of 5; len≥0x1e | rx: clears pending 5 with the same assetID [rkof 0x104ed4] |
+| 0x0d | asset receiver → source | Asset Available Ack | echo of 5; len≥0x1e | rx: clears pending 5 with the same assetID [rkof 0x104ed4] |
 | 0x0e | A→C | Data Transfer Notification Ack | +6 u16 flags; len≥2 | rx: 1 → ctx+0x4c, 2 → ctx+0x54, else 0x1a [rkof 0x1044ba] |
-| 0x0f | C→A | Processing Notification Ack | +6 assetID, +8 flags; len≥4 | rx: asset+0x98 cb, release [rkof 0x104864] |
+| 0x0f | asset source → receiver | Processing Notification Ack | +6 assetID, +8 flags; len≥4 | rx: asset+0x98 cb, release [rkof 0x104864] |
 | 0x10 | A→C | Rescinded Ack | +6 assetID; len≥2 | rx: ctx+0xac (all) / asset+0x84 [rkof 0x104474] |
 | 0x11 | C→A | Dynamic Asset Solicitation | +6 4cc tag; len≥4 | Reply **0x12** (+6 u32 status 0, +10 tag) [rkof 0x104b9a–0x104c04]; ctx+0xa4 → 0x75988: tags HSML, VERS, MTIC (platform `FUN_000bddcc`; LOGS/CRSH listed but rejected on that path); failure → **0x13**(tag, 0x1a); success: the platform later offers the asset with 5 (Inferred). |
 | 0x12 | A→C | Solicitation Ack | +6 u32 status, +10 tag; len≥8 | rx: clears pending 0x11 by tag [rkof 0x104fc6] |
@@ -247,7 +363,8 @@ Tags 1–4 and 9 fall back to "UNKNOWN" (0x1e8370) without a callback
    The buds take only `FTAB` (update.md §3). Max per request = ep[1].
 3. Pause/resume **0x08**; rescind **0x0c**.
 4. Fully staged → **0x09** flags 1 [rkof 0x106b50], "Asset <%u> fully staged".
-5. **0x0a** apply (calvados never sends it): `FUN_000756d4` → `FUN_000bc390`
+5. **0x0a** apply (sent by Calvados only for the staged A3122 case relay,
+   not for the ordinary bud update): `FUN_000756d4` → `FUN_000bc390`
    [rkof 0xbc390]: only from transport 0x10/0x11 (`bic #1; cmp #0x10`
    [rkof 0xbc3a0]); if staged is newer than running (`FUN_000bfd5c`,
    `FUN_001082e4`) `FUN_00086b1c` (NVRAM state save, Inferred pre-reset)
@@ -262,7 +379,7 @@ Tags 1–4 and 9 fall back to "UNKNOWN" (0x1e8370) without a callback
   tagged **"IM4M"** [rkof 0x102aa8] and offers it with **0x05** (flags =
   dynamic) [rkof 0x76b74 → 0x106c38]; the controller pulls it (0x06/0x07).
   Requested only for payloads whose metadata has `0x88B29100` ≠ 0; in the
-  stock package only `R1FW` (update.md §4–5).
+  Pro 2 package studied here only `R1FW` (update.md §4–5).
 - Metadata TLVs [rkof 0x76968–0x76b58, 0x102b08–0x102d3a]:
 
 | TLV | Size | Value |
@@ -279,8 +396,10 @@ Tags 1–4 and 9 fall back to "UNKNOWN" (0x1e8370) without a callback
 | 0x88B29110 (×n) | var | measurements from list ctx+0x390; sub-TLVs 0x88B29115/0x88B29116 rewritten [rkof 0x102c94] |
 | 0x88B2910E | 4 | SuperBinary asset+0x120 |
 
-  So the asset is a template naming the identity fields; the values come
-  from Bulk Info Query 0x23/0x25 (update.md §5).
+  In this Pro 2 code the asset is a template naming the identity fields;
+  Bulk Info Query 0x23/0x25 can supply values (update.md §5). On the A3122
+  running 8B34, the case supplied its ROSE identity values in the offered
+  IM4M payload metadata itself ([case capture](a3122-case-relay.md#case-archive-and-personalization)).
 - Delivery back: a SuperBinary whose payload (**FTAB/LTAB/RTAB** or
   **HSML**) carries metadata TLV **0x88B29130**; `FUN_000bd0ac` (event 0xc
   of `FUN_00078824` [rkof 0x78914]) writes it to `mani.00` and logs

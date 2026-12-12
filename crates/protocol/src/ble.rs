@@ -106,7 +106,7 @@ impl Pattern {
     }
 
     /// Not from the closed case (as far as the lid bit holds; see
-    /// [`Status::IN_CASE`]).
+    /// `Status::IN_CASE`).
     pub fn lid_open(self) -> Self {
         self.with(Field::Lid, Lid::CLOSED.bits(), 0)
     }

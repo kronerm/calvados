@@ -29,7 +29,7 @@ are a tap away.
 
 | | Minimum | Tested with |
 |---|---|---|
-| AirPods | AirPods Pro 2 (other AACP AirPods may work) | AirPods Pro 2 (USB-C) |
+| AirPods | AirPods Pro 2 (other AACP AirPods may work) | AirPods Pro 2 (USB-C), plus [earbud firmware updates](#updating-the-airpods-firmware) on Pro 3 |
 | Android | 12, with an Xposed framework on libxposed API 101 ([Vector] 2.1+) | 16 and 17 (Pixel 9) |
 | BlueZ | 5.60 | 5.87 |
 | PipeWire | 0.3 | 1.6.8 |
@@ -125,6 +125,19 @@ systemctl --user daemon-reload && systemctl --user enable --now calvados
 
 After an update, install again and `systemctl --user restart calvados`.
 
+The Pro 3 case command also uses Python 3, curl, libtatsu and libplist.
+The Arch package includes the signing helper. Install its optional runtime
+dependencies with `sudo pacman -S --needed python curl libtatsu libplist`.
+For the Cargo installation above, install the development files for libtatsu
+and libplist, a C compiler, pkg-config and make. From the repository root run:
+
+```sh
+make -C tools/firmware/rose PREFIX="$HOME/.local" install
+~/.local/bin/calvados firmware check-case-runtime
+```
+
+The check uses local files and works with the case disconnected.
+
 The laptop stays connected but silent while the phone has the audio, and
 takes it when an MPRIS player starts playing audio on it. A player that
 only remote-controls another device (Spotify Connect and the like) doesn't
@@ -163,35 +176,120 @@ calvados firmware status|update|cancel
 
 When Apple has newer firmware, the panel and the notification say so and
 offer **Update**.
+Calvados reads the image named in Apple's ZIP and checks the earbud firmware
+table against its embedded SHA-256 digest before offering it.
 
 1. Put both buds in the case, plug it in, keep the lid open. Your other
    calvados devices can stay connected; turn off Bluetooth on any iPhone
    or Mac nearby.
 2. Tap **Update** (or `calvados firmware update`). It downloads the
-   firmware from Apple and sends it: about 5 minutes, until it says
-   "Staged: close the lid".
+   firmware from Apple and transfers it over Bluetooth. Wait for
+   "Staged: close the lid". The Pro 3 transfer from 8B34 to 9B47 took
+   6 min 10 s in one Linux run.
 3. Close the lid and leave the case plugged in for about 30 minutes: the
    case installs it on both buds.
-4. Open the lid; the new version shows once they're connected.
+4. Open the lid and reconnect. If the display still says "Staged" and two
+   hosts are connected, disconnect the other host briefly. Calvados can
+   then read the running version from the earbuds. While either host
+   reports a staged update, leave the case to finish installing it.
+   If the old version still appears, reconnect after charging with the lid
+   closed. Calvados checks once per settled connection. `cancel` can withdraw
+   an active transfer but cannot undo staging.
 
-If it fails, the line says why; close and reopen the case and try again.
-The AirPods talk updates with one device at a time: calvados leaves that
-alone while another device is connected, but an Apple device may not. If
-they don't answer, disconnect it and retry. Your other calvados device
-shows the progress meanwhile.
+If the transfer fails before staging, check the reported reason. The
+AirPods talk to one updater at a time. If they stop answering, disconnect
+other hosts, close and reopen the case, then retry. A second Calvados
+device can follow the progress.
 
-**How safe is it?** The AirPods only accept Apple-signed firmware newer
-than what they run, and install it themselves, as they do from an iPhone.
-It was done from Linux (9.0.348 to 9.1.47); the phone runs the same code.
-Still, if an update goes wrong, only Apple can fix it.
+**How safe is it?** Calvados checks for a newer earbud release before
+offering it. The AirPods verify and install the firmware themselves.
+Linux updates have been verified on AirPods Pro 2 (USB-C) from 9A348 to
+9B47 and on AirPods Pro 3 (A3063 primary) from 8B34 to 9B47. The Android
+app uses the same update engine. See the [hardware results](docs/uarp.md#observed-on-real-pods).
+A failed update may leave the device unusable and require service.
 
-**The case isn't updated.** Its firmware is in the same package but is
+**AirPods Pro 3 earbuds.** Calvados looks up firmware in Apple's A3064
+catalog when the primary reports A3063, A3064 or A3065. For A3065, only
+the catalog lookup and package validation have been tested, offline with
+the original 9B47 archive. A transfer and installation on A3065 hardware
+remain unverified.
+
+**AirPods Pro 2 charging case.** Its firmware is in the same package but is
 never offered. A case on firmware before 9.0 can be updated only by an
 iPhone or Mac that has the AirPods in Find My; from 9.0 on it can be
 reached through the buds, which calvados doesn't do yet. To see the
 case's version, plug it into a computer: `lsusb -v -d 05ac:139e | grep
 bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 (7.1 to 8.1).
+
+**AirPods Pro 3 charging case (A3122).** The separate Linux case updater
+accepts a primary reporting A3063, A3064 or A3065. The A3065 relay has been
+tested only in software with the original 9B47 archives. If AACP Device
+Information (`0x1D`) is missing, the daemon can also read the paired device's
+GATT model and firmware revision. It checks the firmware train against the
+active primary's own UARP reply before offering the shared earbud image.
+Keep the lid open until the log says `case may now be closed`.
+
+In the hardware run, with the earbuds on 9B47, the case reported 8B34
+through the primary when the lid closed. The case archive includes a ROSE
+payload requiring a case-specific Rap ticket.
+`calvados firmware check-case-9b47 ZIP` verifies that archive offline and
+reports the requirement. `calvados daemon-rap PAIRED_BT_ADDRESS ZIP` remains a
+diagnostic that does not start a transfer.
+
+The live case command sends device-specific signing fields, including
+the case ECID and nonce hash, to Apple's signing service. It can also
+acknowledge a crash report (`CRSH`), which may let the case discard it.
+Keep raw traces and signing data private.
+
+The case updater uses the same D-Bus name as the regular daemon. If your
+user service is running, stop it for this session. Substitute the paired
+earbud address and the paths to the two original 9B47 archives, case first:
+
+```sh
+systemctl --user stop calvados
+calvados daemon-case-9b47 PAIRED_BT_ADDRESS CASE_ZIP BUDS_ZIP
+```
+
+Begin with both earbuds seated, USB-C power connected and the lid open.
+The command keeps the primary earbud connected across lid closure by
+offering the A3064 image. It serves at most 10% of its original FTAB
+without staging it.
+If the session pauses after connecting, the daemon reports what the primary
+is waiting for. In particular, battery notifications can arrive before the
+AACP Device Information message that identifies the earbud model.
+After the lid closes, watch for downstream endpoint 1. In the successful
+run, about 15 minutes elapsed between the first case firmware request and
+the last stock reply.
+Leave the case closed and powered during the transfer and installation.
+Calvados checks the active case version, serves the original
+A3122 firmware including all of ROSE, reads the case's IM4M challenge and
+requests a Rap ticket from Apple's signing service. After the case processes
+the ticket and stages the parent asset, the client acknowledges processing
+(`0x0F`), sends Apply Staged Assets (`0x0A`) on the same relay and checks the
+`0x0B` response. It does not offer 9B47 when the case already reports that
+version or newer. The normal earbud updater and Android do not enter this
+opt-in path. To cancel before Apply, run `calvados firmware cancel` in
+another terminal. A new attempt requires a new invocation. If the link
+drops after Apply, check the running case version in a fresh session before
+considering another attempt. The earbud version cannot confirm installation
+on the case. After the session, exit the foreground daemon with Ctrl-C
+and restore the service
+with `systemctl --user start calvados` if it was running before.
+
+This firmware path is experimental and provided as is, without warranty.
+Installing firmware can leave the case unusable; the person running it accepts
+that risk and should verify the case model and both Apple archives first.
+
+On 10 December 2026, the A3122 returned `0x0B status=0, flags=1` for Apply.
+After its spontaneous USB disconnect, an independent read-only Bluetooth
+session reported active case version **9.1.47.0**, pending version
+**0.0.0.0** and last error **0/0**. The primary earbud also reported
+**9.1.47.0**. Initial USB re-enumeration failed with `-71`; a cable replug on
+the same USB port produced a case chime but no new USB event. On a different
+USB port of the same PC, Linux later enumerated the Charging Case HID device
+(`05ac:13a1`). The cause of the earlier USB errors is unknown. See the
+[A3122 hardware observations and tests](docs/a3122-case-relay.md).
 
 ## Logs
 
@@ -216,6 +314,9 @@ bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
   advertisement, and the Android approach (both Bluetooth stack hooks).
 - [openulla]: the firmware's AAP framing and command table.
 - [uarp-dump], [ftab-dump], [linden/uarp]: the firmware's container formats.
+- [AppleDB] archived the build records used to locate older Apple packages.
+- [apple-compressions] supplied the LZBitmapFast2 decoder used to verify
+  the firmware notes on CTAB.
 - [Tabler Icons] (MIT): the icons.
 
 [LibrePods]: https://github.com/librepods-org/librepods
@@ -223,6 +324,8 @@ bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 [uarp-dump]: https://github.com/19h/uarp-dump
 [ftab-dump]: https://github.com/19h/ftab-dump
 [linden/uarp]: https://github.com/linden/uarp
+[AppleDB]: https://github.com/littlebyteorg/appledb
+[apple-compressions]: https://github.com/retrowave3/apple-compressions
 [Tabler Icons]: https://tabler.io/icons
 
 The firmware research: [`docs/firmware.md`](docs/firmware.md).

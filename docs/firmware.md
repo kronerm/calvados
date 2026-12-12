@@ -64,7 +64,7 @@ The pods tested with calvados (Observed, GATT Device Information and AACP
 ran 7.1 (`71.2256000021000000.6663`; UARP: 7.1.21.0, i.e. 7B21,
 `tools/firmware/uarp_probe.py`) until Oct 27, then 9A348 (updated over
 GATT); 9B47 was staged over AACP on Nov 14 ([uarp.md](uarp.md)). Offsets
-here are from 9A348 unless a build is named.
+here are from Pro 2 USB-C 9A348 unless another model or build is named.
 
 ### Version strings
 
@@ -72,15 +72,34 @@ here are from 9A348 unless a build is named.
 `90.3431000025000000.6807` (its `bver` entry: `…|date:2026 8 17|updv:348`).
 The same string is GATT `2A26` and AACP `0x1D` slot 4.
 
+On Pro 3 9B47, the A3064 ZIP's `Info.plist` gives `CFBundleVersion`
+`91.3431000029700000.0`. Inside the image, `FTAB/bver` (SuperBinary
+offset `0xea37f9`) starts with `91.3431046004000000.29` and gives
+`updv:47`. Slots 4 and 5 of the primary's `0x1D` both reported this
+second string. UARP information tag 5 on the earbuds returned `9.1.47.0`.
+
+LibrePods labels slot 10 “Version 3”. It displayed `8454688` (`0x810220`)
+on 8B34. On 9B47 we captured `9503472` (`0x9102f0`) from
+the A3064 primary while the downstream A3122 still reported `8.1.34.0`.
+After the case update, an A3063 primary also reported `9503472` and case
+tag 5 returned `9.1.47.0`. For these two earbud builds the number matches
+`(major << 20) | (minor << 16) | (release << 4)` (Inferred). Both samples
+have a zero low nibble, whose meaning is unknown. The same case exposed
+USB `bcdDevice` `0x5109` before the update and `0x5b00` afterward.
+Use its own UARP tag 5 for the full active version. [Case readback](a3122-case-relay.md)
+
 ## Containers
 
 - `firmware.uarp`: a UARP SuperBinary, big-endian. Payload headers start at
   the offset in the header's +36 (length at +40); each is `[length 4]
-  [tag 4] …` with the payload's offset and size at +32. Payloads (9A348):
+  [tag 4] …` with the payload's offset and size at +32. Pro 2 USB-C 9A348 contains
   `AUxx` (audio assets), `CMAP`, `CTAB`, `FTAB`, `NERF`, `R1FW` (recovery),
-  `STFC`, `STFW`, `TMAP`.
-- `FTAB` (and `R1FW`, `STFC`, `STFW`): `rkosftab` tables, little-endian;
-  magic at +0x20, 16-byte entries from +0x30: `[tag 4] [offset 4] [size 4]
+  `STFC`, `STFW` and `TMAP`.
+- The extractor recognizes little-endian `rkosftab` tables by their magic
+  at +0x20. On Pro 2 USB-C 9A348 and 9B47, `FTAB` and `R1FW` have this
+  magic. At the same offset `STFC` and `STFW` contain MCU vector-table data.
+  The directory starts at +0x30 with 16-byte entries
+  `[tag 4] [offset 4] [size 4]
   [pad 4]`, offsets from the table's start. `sbd2` is an empty entry
   mid-table (stopping at the first empty entry misses `rkof`).
 - `BuildManifest.plist`: Image4, every entry `Personalize = True` (see the
@@ -104,12 +123,16 @@ All code images: ARM Thumb-2 (Cortex-M), little-endian; analyzed loaded at
 
 ## Other models and builds
 
-Every model has its own asset (`A2618` is the Lightning AirPods Pro 2;
-cases have their own; other generations use H1, a different chip), and the
-layout moves between builds. To find a landmark in another build, search
-for what's named under "found by", not the address.
+For the bundle layouts and verified image formats across AirPods, Pro and
+Max, see [Firmware packages by AirPods family](firmware-packages.md).
 
-**9B47** (9.1.47, train GongB, 2026-10-23, `updv` 47; Apple: "bug fixes"),
+Catalog identifiers can be shared. The Pro 2 Lightning catalog is `A2618`.
+Pro 3 earbuds use `A3064` and their case uses `A3122`
+([model mapping](uarp.md#airpods-pro-3-on-linux)). The layout moves between
+builds. To find a landmark in another build, search for what's named under
+"found by", not the address.
+
+**Pro 2 USB-C 9B47** (9.1.47, train GongB, 2026-10-23, `updv` 47; Apple: "bug fixes"),
 diffed against 9A348 (shift map, masked byte compare, all 83 HSM tables,
 landmark decompiles). Only `rkof` and `aopf` changed (the rest: version
 stamps); `aopf` isn't analyzed. `rkof` code moved by 2-58 bytes
@@ -124,6 +147,52 @@ gate (0xc6184), the AACP dispatch (0x6cf48 unmoved, identical). Changed:
 - an Inferred RSSI sampler, HSM 0x1c5c30: one state fewer, its action 0
   one event earlier, a field added;
 - 0x7ba60 (ids 0x67/0x68): no longer skipped when 0xc6184() is false.
+
+### AirPods Pro 3 packages
+
+The SHA-256 digests identify the complete Apple ZIPs used here.
+
+| Build | Catalog | ZIP SHA-256 |
+|---|---|---|
+| 8B34 | A3064 | `6a1d984ed4aedf1b3c3e9821e73f0efeec2a53bc979287024768effba9435fbf` |
+| 9A348 | A3064 | `0705f8a4bfde09f8c8ad5969c9c84eafcf876d6903efd348cf1c54bcf20d8750` |
+| 9A348 | A3122 | `90e345c960d8d324263950f057af46ee77f2094b4452173d23e3f57395dd88c4` |
+| 9B47 | A3064 | `cbfe1a82638fbc9a52f0f054b730bbc158fcf10745a68cb0dc705622ed1e9b2a` |
+| 9B47 | A3122 | `3ad0de779ca60540795e96388d29193ff7963be3f24b832d2cb711b2a5046201` |
+
+**Earbud and case images.** Both 9B47 build manifests name `AirPods3,4`
+and board `b788ap`. The top-level `Info.plist` identifies the distribution
+in `CFBundleIdentifier`. On each of 9A348 and 9B47, comparing the ranges
+in the two SuperBinary directories gives 17 of 19 payloads with identical
+data, including `BAPP`, `NERF`, `ROSE` and `STFW`. The exceptions are
+`CTAB` and `FTAB`. Within each build every one of the 37 `FTAB` directory
+entries matches in tag, offset, length and contents across the two ZIPs,
+including `rkof`. All differing bytes of the `FTAB` payload fall inside
+its embedded `IM4M`. On 9B47 the little-endian offset and length at
+`FTAB+0x10` and `+0x14` give `0x804a00` and 3,463 bytes. In both
+A3122 images `ROSE` has the `rkosftab` magic at +0x20. A parser looking
+for the same magic in `STFW` will miss that image.
+
+**Telemetry maps.** All five images have two `TMAP` entries. Under
+the extraction directory, `TMAP.1/payload.bin` contains the first map
+(A3122), and `TMAP/payload.bin` the last (A3064). Pro 2 USB-C 9B47
+has `TMAP.1` (A2700), `TMAP.2` (A2968) and `TMAP` (A2699).
+The same naming rule preserves repeated `CMAP` tags. Use a separate output
+directory per image when comparing builds. [Extractor](../tools/firmware/extract.py)
+
+Each map is an NSKeyedArchiver binary plist. Select the case map by the
+root dictionary's `AppleModelNumber`, since the suffix gives the occurrence
+within that image. The entire 69,454-byte A3122
+map is identical in the four 9A348 and 9B47 archives (SHA-256
+`858f40f260ccfab3ef4b91616270f9577e29c5b08a201b484b6400a265cb027c`).
+
+In the 8B34 map the `AccessoryCase.fwupdate` event (ID `0x50001`) has
+87 fields totalling 423 bytes. By 9A348 (ID `0x50002`) a four-byte
+unsigned field named `event_id` had been inserted at byte 37 of the
+little-endian event data. The other 87 field definitions retain their
+order. A decoder using the 8B34 layout on the later 427-byte record would
+misread every field after that insertion. The event ID in the `MTIC`
+payload's metadata is a separate, big-endian value. [Captured case metrics](uarp.md#a3122-relay-traffic-observed-10-december-2026)
 
 ## AAP and AACP (`rkof`, 9A348)
 
@@ -182,7 +251,7 @@ are 16 binary bytes (+ NUL), so a string parser must stop before them
 (Observed, the order of the strings seen with no empty slot): 0 name,
 1 model, 2 manufacturer, 3 serial, 4 and 5 firmware version, 6 `1.0.0`,
 7 the updater's bundle id (`com.apple.accessory.updater.app.71`), 8 and 9
-the buds' serials, 10 a number (7 digits).
+the buds' serials, 10 a decimal number (see [Pro 3 version readings](#version-strings)).
 
 Control (0x09) frames all go out through `0x6e804(session, id, value)`,
 the only sender of opcode 9 (no other `0x6e55c` call passes it). It is
@@ -232,26 +301,29 @@ POSH SECURE_SENSOR GATT`] index the registration calls.
 - **Personalization (Image4)**: the BuildManifest marks every entry
   `Personalize = True`, but the buds' images come with an Apple-signed
   manifest that binds no ECID and no nonce, valid for every pair of the
-  model; only the case's UWB firmware (`R1FW`) asks for a ticket (TSS
-  prefix `Rap`). The `AudioAP1` request format, if ever needed, is
+  model. On this Pro 2 build only the case's UWB firmware (`R1FW`) asks
+  for a ticket (TSS prefix `Rap`). The `AudioAP1` request format, if ever needed, is
   libtatsu's `tss_request_add_durant_tags`. Safety, A/B slots and the
-  steps: [update.md](update.md).
-- The package is a whole image, not a delta (`RestoreBehavior = Erase`, every
-  image present), and Apple's catalog has only the current build, so a host
-  that can update one old version can update any.
+  steps: [update.md](update.md). The Pro 3 A3122 9B47 archive identifies
+  `ROSE` as the payload requiring Rap personalization
+  ([case archive](a3122-case-relay.md#case-archive-and-personalization)).
+- The package carries full images (`RestoreBehavior = Erase`). It can be
+  inspected without a starting image. Acceptance from a particular running
+  version is a separate observation.
 
 ## Crash logs
 
 `rkof` keeps core dumps and crash logs (`crash_log.cpp`, `CrashLog.cpp`,
 "coredump core %u section %u size %zu offset %zu", "coredump aborted during
 previous boot", `CrashReporterKey`, a halt-or-reboot crash policy; strings
-around `0x1dd35e`–`0x1ddb7a`, `0x1c3410`). Not over UARP: the solicitation
+around `0x1dd35e`–`0x1ddb7a`, `0x1c3410`). On this Pro 2 bud the UARP solicitation
 handler [`0xbddcc`] serves `HSML`, `VERS` and `MTIC` (asset types 4, 7,
 0x16) and refuses `LOGS` and `CRSH`, which it only considers from endpoint
 type 0xe; a host *offering* an asset with one of those three tags reaches
 `Spicy_LogAbort` [`0xbcd82`, `0xbcdca`]. `MTIC` is a RAM metrics queue
 (provider 0x1e: per paired host usage, 300 bytes; provider 1: power and
-usage, 704 bytes), no crash data.
+usage, 704 bytes), no crash data. On the Pro 3 A3122 running 8B34, the
+case itself offered a `CRSH` asset over UARP ([case-originated assets](a3122-case-relay.md#auxiliary-case-assets)).
 
 Over AACP 0x17 (Known from code; the transfer Observed Nov 6: bud 2's
 six 32 KB logs, one per core):
