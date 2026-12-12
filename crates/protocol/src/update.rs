@@ -59,7 +59,7 @@ pub enum UpdateStatus {
     /// The pods acknowledged the offer, asked for nothing yet: they decide
     /// at once when charging in an open case, else defer.
     Deferred,
-    /// `percent` of `FTAB` is with the pods.
+    /// Estimated from the furthest FTAB offset served on this connection.
     Transferring {
         percent: u8,
     },
@@ -298,8 +298,10 @@ pub struct Updater {
     deadline: Instant,
     /// Transport drops since the last request served.
     drops: u8,
-    /// How much of `FTAB` the pods have, by their last request.
+    /// Furthest FTAB byte served on the current transport.
     position: u32,
+    /// Keep the previous estimate through reconnection until the first FTAB read.
+    resuming: bool,
     /// When the pods must have answered the offer by.
     answer_by: Option<Instant>,
 }
@@ -319,6 +321,7 @@ impl Updater {
             deadline: limit.map_or(now + WATCHDOG, |limit| limit.min(now + WATCHDOG)),
             drops: 0,
             position: 0,
+            resuming: false,
             answer_by: None,
         }
     }
@@ -404,6 +407,7 @@ impl Updater {
         self.change(|updater| {
             updater.drops += 1;
             updater.transport = Transport::Lost;
+            updater.resuming = true;
             match updater.drops > DROPS {
                 true => updater.phase = Phase::Failed(Failure::Lost),
                 false => updater.deadline = now + INTERRUPTED_WAIT,
@@ -509,9 +513,16 @@ impl Updater {
                 .encode(id),
             );
         };
-        if ftab.contains(&offset) {
-            let served = u32::try_from(data.len()).unwrap_or(0);
-            self.position = offset + served - ftab.start;
+        if ftab.contains(&offset) && !data.is_empty() {
+            // A retry can read behind the high-water mark. Only a reconnect
+            // can start a new transfer at an earlier offset.
+            let end = offset.saturating_add(data.len() as u32).min(ftab.end) - ftab.start;
+            self.position = if self.resuming {
+                end
+            } else {
+                self.position.max(end)
+            };
+            self.resuming = false;
         }
         if capped && offset.saturating_add(data.len() as u32) >= cap {
             self.holding = true;
@@ -768,6 +779,30 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_preserves_progress_until_the_transport_restarts() {
+        let start = package().ftab().start;
+        let mut updater = started();
+        let first = request(start, 4);
+        let bytes = served(&updater.received(&first, now()));
+        updater.received(&request(start + 4, 4), now());
+        let progress = updater.status();
+        let retry = updater.received(&first, now());
+        assert_eq!(served(&retry), bytes);
+        assert!(statuses(&retry).is_empty());
+        assert_eq!(updater.status(), progress);
+
+        // A new connection can restart at an earlier offset. Keep showing
+        // the previous estimate until the new primary asks for FTAB data.
+        updater.down(now());
+        updater.up(now());
+        updater.received(&request(0, 4), now());
+        updater.received(&request(start, 0), now());
+        assert_eq!(updater.status(), progress);
+        updater.received(&first, now());
+        assert_eq!(updater.status(), UpdateStatus::Transferring { percent: 13 });
+    }
+
+    #[test]
     fn progress_counts_ftab_only() {
         let ftab = package().ftab();
         let mut updater = started();
@@ -917,6 +952,55 @@ mod tests {
         let outputs = updater.tick(now() + INTERRUPTED_WAIT);
         assert_eq!(statuses(&outputs), [UpdateStatus::Failed(Failure::Lost)]);
         assert_eq!(kinds(&outputs), [], "no transport to rescind on");
+    }
+
+    #[test]
+    fn only_unfinished_transfers_are_offered_again() {
+        let bytes = package_bytes();
+        let ftab = package().ftab();
+        let steps = [
+            offer_ack(),
+            request(0, 44),
+            request(ftab.start, 4),
+            request(ftab.start + 4, 4),
+            request(ftab.end - 4, 4),
+        ];
+        // Drop the link after the offer, then after each successive reply.
+        for prefix in 0..=steps.len() {
+            let mut updater = Updater::new(package(), Goal::Install, now());
+            let offer = updater.up(now());
+            for message in &steps[..prefix] {
+                updater.received(message, now());
+            }
+            assert!(kinds(&updater.down(now())).is_empty());
+            let again = updater.up(now());
+            assert_eq!(kinds(&again), [0, 1, 5]);
+            assert_eq!(again[..3], offer[..3]);
+            let offset = ftab.start + 2;
+            let data = served(&updater.received(&request(offset, 4), now()));
+            assert_eq!(data, bytes[offset as usize..offset as usize + 4]);
+            assert!(updater.running(updater.version()).is_empty());
+            assert!(matches!(
+                updater.status(),
+                UpdateStatus::Transferring { .. }
+            ));
+        }
+
+        for flags in [1, 3] {
+            let mut updater = started();
+            updater.received(&processing(flags), now());
+            updater.down(now());
+            assert!(updater.up(now()).is_empty());
+            let version = updater.version();
+            if flags == 1 {
+                assert_eq!(updater.status(), UpdateStatus::Staged);
+                updater.running(version);
+                assert_eq!(updater.status(), UpdateStatus::Done(version));
+            } else {
+                assert!(updater.running(version).is_empty());
+                assert!(matches!(updater.status(), UpdateStatus::Failed(_)));
+            }
+        }
     }
 
     #[test]
