@@ -88,6 +88,12 @@ case charging, Calvados reported `updated to 9.1.47`. An independent GATT
 read returned protocol 6 and `9.1.47.0` for the running firmware (tag 5).
 Tag 6 still returned `8.1.34.0` in that session. No case image was offered.
 
+In later read-only sessions on that pair, AACP identified the left
+primary as A3064 and the right as A3063 on fresh connections. Each
+returned `9.1.47.0` for tag 5 and `91.3431046004000000.29` for Firmware
+Revision (`2A26`). Model Number (`2A24`) agreed with AACP on both sides.
+The revision string differs from the catalog entry for the same build.
+
 The A3064 catalog lists the firmware as `91.3431000029700000.0`. Its
 build label `9B47` supplies the release number; the SuperBinary header
 confirms `9.1.47`. Apple's A3122 case archive also says 9B47 and contains

@@ -338,8 +338,8 @@ impl Battery {
             BatteryComponent::Right => &mut self.right,
             BatteryComponent::Case => &mut self.case,
         };
-        // A disconnected component reports a bogus 0% (the case, whenever no
-        // bud is inside); keep the last real level, marked disconnected.
+        // A disconnected case can report 0 or 255. Keep the last real
+        // level for display and mark it disconnected.
         *slot = match (info.status, *slot) {
             (Some(ChargingStatus::Disconnected), last) => last.map(|last| BatteryInfo {
                 status: info.status,
@@ -411,6 +411,13 @@ mod tests {
         assert_eq!(summary(&state.battery), "L 80%+ R 75% Case 60%");
         state.apply(&case(0, ChargingStatus::Disconnected));
         assert_eq!(summary(&state.battery), "L 80%+ R 75% Case (60%)");
+
+        // A3122 on 9B47, just after the right bud was put back.
+        state.apply(&case(100, ChargingStatus::Charging));
+        state.apply(&case(255, ChargingStatus::Disconnected));
+        assert_eq!(summary(&state.battery), "L 80%+ R 75% Case (100%)");
+        state.apply(&case(100, ChargingStatus::Charging));
+        assert_eq!(summary(&state.battery), "L 80%+ R 75% Case 100%+");
     }
 
     #[test]
