@@ -332,7 +332,13 @@ impl DeviceState {
 }
 
 impl Battery {
-    fn update(&mut self, info: BatteryInfo) {
+    fn update(&mut self, mut info: BatteryInfo) {
+        // A Pro 3 bud reported 0xff even while charging. Treat the
+        // reading as unavailable until the next valid report.
+        if info.level > 100 {
+            info.status = Some(ChargingStatus::Disconnected);
+        }
+
         let slot = match info.component {
             BatteryComponent::Left => &mut self.left,
             BatteryComponent::Right => &mut self.right,
@@ -389,6 +395,41 @@ mod tests {
         })
         .collect::<Vec<_>>()
         .join(" ")
+    }
+
+    #[test]
+    fn invalid_bud_level_does_not_hide_the_other_components() {
+        let mut state = DeviceState::default();
+        // One 9B47 report with all three components marked charging.
+        let frame = hex::decode("0400040004000304016401010201ff01010801640101").unwrap();
+        state.apply(&Packet::parse(&frame).unwrap());
+        assert_eq!(summary(&state.battery), "L 100%+ Case 100%+");
+        assert!(state.battery.right.is_none());
+    }
+
+    #[test]
+    fn invalid_levels_are_never_live_and_recover_on_the_next_report() {
+        let mut state = DeviceState::default();
+        let report = |level| {
+            Packet::Battery(vec![BatteryInfo::new(
+                BatteryComponent::Right,
+                level,
+                ChargingStatus::Charging,
+            )])
+        };
+        state.apply(&report(255));
+        assert!(state.battery.is_empty());
+        state.apply(&report(72));
+        for level in 101..=255 {
+            state.apply(&report(level));
+            assert!(!state.battery.is_live());
+            assert_eq!(summary(&state.battery), "R (72%)");
+        }
+        for level in [0, 100] {
+            state.apply(&report(level));
+            assert!(state.battery.is_live());
+            assert_eq!(summary(&state.battery), format!("R {level}%+"));
+        }
     }
 
     #[test]
