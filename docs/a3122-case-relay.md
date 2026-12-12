@@ -267,22 +267,29 @@ case reply, a cached firmware version or a missing characteristic cannot
 authorize an offer. The log identifies the successful fallback as
 `GATT DIS + primary UARP`. A role change or reconnect requires new evidence.
 
-On one Pro 3 pair, BlueZ reported `ServicesResolved=true` with no GATT
-services. In that specific case the daemon opens a BR/EDR ATT channel
-on the AACP adapter to the paired peer. It uses
-[Find By Type Value and Read By Type](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core_v7.0/out/en/host/attributeprotocol-att--specification.html)
-to locate one primary DIS and read both values within its handle range.
-It checks the rest of each range for duplicates. A nonempty BlueZ service
-list with missing or ambiguous fields, a resolution error or an invalid
-ATT reply leaves the daemon waiting for AACP identity.
+On my Pro 3 pair, BlueZ sometimes reported an empty GATT service list.
+On another connection, `ServicesResolved` stayed false for 30 seconds
+while direct reads worked. The daemon tries BR/EDR ATT on the AACP
+adapter if the list is empty or resolution is still pending after five
+seconds. It checks the pairing and connection again. A BlueZ error or
+a nonempty list with incomplete or ambiguous DIS data stops the lookup.
 
-A separate reader obtained both values four times on 9B47, twice per
-primary. In three of those trials the BlueZ reader could not find DIS on
-the same connection. The reader queried the two types across all handles.
-The stricter service discovery above and the complete path without
-`0x1D` have only been tested offline. In the controller test a virtual
-A3065 on 8B41 and an A3122 on 8A357 reached the case offer with the two
-original 9B47 archives. No physical A3065 was available.
+The reader uses [Find By Type Value and Read By Type](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core_v7.0/out/en/host/attributeprotocol-att--specification.html)
+to locate one primary DIS and read both values within its handle range.
+It checks the rest of each range for duplicates. On 9B47 a search for
+another Model Number from `0048` through `004E` returned `01 08 4E 00 0A`
+(Attribute Not Found at the last handle). For Read By Type only, the
+reader accepts either boundary of the requested range in that error.
+A second result still fails discovery.
+
+I tested the reader on a single pair with A3063 and A3064 as primary
+in separate sessions. A read-only client ignored `0x1D` for selection
+and checked it independently. Both primaries and the case through each
+one reported UARP 6, active `9.1.47.0` and pending `0.0.0.0`. I made no
+firmware offer in these sessions. Both buds actually sent `0x1D`.
+The full update path without that message and the A3065 route remain
+offline tests. A virtual A3065 on 8B41 and an A3122 on 8A357 reached
+the case offer with the two original 9B47 archives.
 
 ### Case transfer
 

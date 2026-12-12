@@ -29,7 +29,19 @@ pub(super) async fn read(
     local: std::io::Result<bluer::Address>,
 ) -> Result<Identity> {
     check_peer(device).await?;
-    let services = device.services().await?;
+    // A paired Classic link can answer DIS while ServicesResolved stays
+    // false. Give BlueZ a chance to finish first. Never retry a rejected
+    // or ambiguous service read over another transport.
+    let services = match tokio::time::timeout(std::time::Duration::from_secs(5), device.services())
+        .await
+    {
+        Ok(result) => result?,
+        Err(_) if !device.is_services_resolved().await? => {
+            tracing::info!(target: "calvados::rap", "BlueZ services still unresolved, trying paired BR/EDR ATT");
+            return att::read(device, local.context("AACP adapter unavailable")?).await;
+        }
+        Err(_) => anyhow::bail!("BlueZ service enumeration timed out"),
+    };
     if services.is_empty() {
         tracing::info!(target: "calvados::rap", "BlueZ resolved no GATT services, reading DIS over BR/EDR ATT");
         return att::read(device, local.context("AACP adapter unavailable")?).await;

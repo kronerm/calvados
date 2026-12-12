@@ -73,9 +73,14 @@ async fn expect_end(link: &mut impl Bearer, mut query: Vec<u8>, last: u16, end: 
     if last < end {
         let [lo, hi] = (last + 1).to_le_bytes();
         query[1..3].copy_from_slice(&[lo, hi]);
-        let expected = [0x01, query[0], lo, hi, 0x0a];
+        let reply = link.exchange(&query).await?;
+        // On 9B47 a Read By Type continuation for 0x0048..=0x004e
+        // returned Attribute Not Found at the end of the service.
+        let [end_lo, end_hi] = end.to_le_bytes();
         ensure!(
-            link.exchange(&query).await? == expected,
+            reply == [0x01, query[0], lo, hi, 0x0a]
+                || (query[0] == READ_BY_TYPE
+                    && reply == [0x01, READ_BY_TYPE, end_lo, end_hi, 0x0a]),
             "ambiguous or incomplete DIS discovery"
         );
     }
@@ -166,6 +171,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn read_by_type_can_report_the_last_handle_of_the_service() {
+        let mut link = Script(VecDeque::from([(
+            vec![8, 0x48, 0, 0x4e, 0, 0x24, 0x2a],
+            vec![1, 8, 0x4e, 0, 10],
+        )]));
+        let query = request(READ_BY_TYPE, 0x40, 0x4e, MODEL_NUMBER);
+        expect_end(&mut link, query, 0x47, 0x4e).await.unwrap();
+        assert!(link.0.is_empty());
+    }
+
+    #[tokio::test]
     async fn stops_on_ambiguous_ranges_or_incomplete_reads() {
         for (index, bad) in [
             (0, vec![7, 0, 0, 8, 2]),
@@ -178,7 +194,10 @@ mod tests {
             (2, b"\x09\x07\x07\x02A30".to_vec()),
             (3, b"\x09\x07\x08\x02A3064".to_vec()),
             (4, vec![]),
+            (1, vec![1, 6, 255, 255, 10]),
             (5, vec![1, 8, 3, 2, 10]),
+            (5, vec![1, 8, 6, 2, 10]),
+            (5, vec![1, 8, 8, 2, 5]),
             (5, vec![1, 6, 4, 2, 10]),
         ] {
             let mut link = script(b"A3063");

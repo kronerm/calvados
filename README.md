@@ -234,8 +234,8 @@ tested only in software with the original 9B47 archives. If AACP Device
 Information (`0x1D`) is missing, the daemon can also read the paired device's
 GATT model and firmware revision. It checks the firmware train against the
 active primary's own UARP reply before offering the shared earbud image.
-If BlueZ resolves the connection but lists no GATT services, the daemon
-tries [direct Device Information reads](docs/a3122-case-relay.md#identifying-the-primary)
+If BlueZ lists no GATT services or still hasn't resolved them after
+five seconds, the daemon tries [direct Device Information reads](docs/a3122-case-relay.md#identifying-the-primary)
 on the same Bluetooth adapter. If identification fails, leave the lid open.
 The log shows the primary side, reported model and image separately.
 Seeing `model="A3063"` with `package="A3064"` is expected.
