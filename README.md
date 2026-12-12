@@ -166,9 +166,10 @@ offer **Update**.
 Calvados reads the image named in Apple's ZIP and checks the earbud firmware
 table against its embedded SHA-256 digest before offering it.
 
-1. Put both buds in the case, plug it in, keep the lid open. Your other
-   calvados devices can stay connected; turn off Bluetooth on any iPhone
-   or Mac nearby.
+1. Fully charge both buds and the case before starting. Keep both buds
+   in the open case and leave it plugged in. The buds can show “charging”
+   even with the cable unplugged. Other Calvados devices can stay connected.
+   Turn off Bluetooth on any nearby iPhone or Mac.
 2. Tap **Update** (or `calvados firmware update`). It downloads the
    firmware from Apple and transfers it over Bluetooth. Wait for
    "Staged: close the lid". The Pro 3 transfer from 8B34 to 9B47 took
