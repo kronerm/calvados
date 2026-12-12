@@ -170,27 +170,30 @@ table against its embedded SHA-256 digest before offering it.
    calvados devices can stay connected; turn off Bluetooth on any iPhone
    or Mac nearby.
 2. Tap **Update** (or `calvados firmware update`). It downloads the
-   firmware from Apple and sends it: about 5 minutes, until it says
-   "Staged: close the lid".
+   firmware from Apple and transfers it over Bluetooth. Wait for
+   "Staged: close the lid". The Pro 3 transfer from 8B34 to 9B47 took
+   6 min 10 s in one Linux run.
 3. Close the lid and leave the case plugged in for about 30 minutes: the
    case installs it on both buds.
 4. Open the lid and reconnect. If the display still says "Staged" and two
    hosts are connected, disconnect the other host briefly. Calvados can
    then read the running version from the earbuds. While either host
    reports a staged update, leave the case to finish installing it.
+   If the old version still appears, reconnect after charging with the lid
+   closed. Calvados checks once per settled connection. `cancel` can withdraw
+   an active transfer but cannot undo staging.
 
-If it fails, the line says why; close and reopen the case and try again.
-The AirPods talk updates with one device at a time: calvados leaves that
-alone while another device is connected, but an Apple device may not. If
-they don't answer, disconnect it and retry. Your other calvados device
-shows the progress meanwhile.
+If the transfer fails before staging, check the reported reason. The
+AirPods talk to one updater at a time. If they stop answering, disconnect
+other hosts, close and reopen the case, then retry. A second Calvados
+device can follow the progress.
 
-**How safe is it?** The AirPods only accept Apple-signed firmware newer
-than what they run, and install it themselves, as they do from an iPhone.
+**How safe is it?** Calvados checks for a newer earbud release before
+offering it. The AirPods verify and install the firmware themselves.
 Linux updates have been verified on AirPods Pro 2 (USB-C) from 9A348 to
 9B47 and on AirPods Pro 3 (A3063 primary) from 8B34 to 9B47. The Android
 app uses the same update engine. See the [hardware results](docs/uarp.md#observed-on-real-pods).
-Still, if an update goes wrong, only Apple can fix it.
+A failed update may leave the device unusable and require service.
 
 **AirPods Pro 3 earbuds.** Calvados looks up firmware in Apple's A3064
 catalog when the primary reports A3063, A3064 or A3065. For A3065, only

@@ -116,8 +116,9 @@ impl Client {
         }))
     }
 
-    /// The package's build from its `version.plist`, read with range
-    /// requests: the zip's directory and that file, a few KB of 11 MB.
+    /// Read the ZIP directory and the plists needed to identify the build.
+    /// The range cache lasts only for this lookup. Installation still checks
+    /// the complete archive against the catalog digest when available.
     fn build_id(&self, url: &str) -> anyhow::Result<BuildId> {
         let length = self
             .0
@@ -127,15 +128,14 @@ impl Client {
             .get("content-length")
             .and_then(|length| length.to_str().ok()?.parse().ok())
             .context("no length")?;
-        let zip = io::BufReader::with_capacity(
-            64 * 1024,
-            Ranges {
-                agent: &self.0,
-                url,
-                length,
-                at: 0,
-            },
-        );
+        let zip = Ranges::new(length, |start, end| {
+            let response = self
+                .0
+                .get(url)
+                .header("Range", &format!("bytes={start}-{}", end - 1))
+                .call()?;
+            partial(response, start, end, length)
+        });
         let mut archive = zip::ZipArchive::new(zip)?;
         let bundle = archive::bundle_path(&mut archive)?;
         let plist = archive::plist(&mut archive, &format!("{bundle}/version.plist"))?;
@@ -195,46 +195,80 @@ impl Client {
     }
 }
 
-/// A remote file read with HTTP range requests.
-struct Ranges<'a> {
-    agent: &'a ureq::Agent,
-    url: &'a str,
+/// Verify the server returned the requested half-open range before caching it.
+fn partial(
+    mut response: ureq::http::Response<ureq::Body>,
+    start: u64,
+    end: u64,
     length: u64,
-    at: u64,
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(response.status() == 206, "expected a partial response");
+    let expected = format!("bytes {start}-{}/{length}", end - 1);
+    let range = response
+        .headers()
+        .get("Content-Range")
+        .context("missing Content-Range")?;
+    anyhow::ensure!(
+        range.as_bytes().eq_ignore_ascii_case(expected.as_bytes()),
+        "unexpected Content-Range"
+    );
+    // Reserve one byte for the EOF check. ureq errors on the read after its limit.
+    Ok(response
+        .body_mut()
+        .with_config()
+        .limit(end - start + 1)
+        .read_to_vec()?)
 }
 
-impl Read for Ranges<'_> {
+/// The ZIP reader seeks repeatedly within the central directory. Keep a
+/// window across seeks, aligned to EOF for the directory and nearby plists.
+struct Ranges<F> {
+    fetch: F,
+    length: u64,
+    at: u64,
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl<F> Ranges<F> {
+    fn new(length: u64, fetch: F) -> Self {
+        Self {
+            fetch,
+            length,
+            at: 0,
+            start: 0,
+            bytes: Vec::new(),
+        }
+    }
+}
+
+impl<F: FnMut(u64, u64) -> anyhow::Result<Vec<u8>>> Read for Ranges<F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.at >= self.length || buf.is_empty() {
             return Ok(0);
         }
-        let end = (self.at + buf.len() as u64).min(self.length) - 1;
-        let bytes = self
-            .agent
-            .get(self.url)
-            .header("Range", &format!("bytes={}-{end}", self.at))
-            .call()
-            .and_then(|mut response| {
-                partial(response.status().as_u16())?;
-                response.body_mut().read_to_vec()
-            })
-            .map_err(io::Error::other)?;
-        let read = bytes.len().min(buf.len());
-        buf[..read].copy_from_slice(&bytes[..read]);
+        if !(self.start..self.start + self.bytes.len() as u64).contains(&self.at) {
+            const WINDOW: u64 = 4096;
+            let start = self.at.min(self.length.saturating_sub(WINDOW));
+            let end = self.length.min(start + WINDOW);
+            let bytes = (self.fetch)(start, end).map_err(io::Error::other)?;
+            if bytes.len() as u64 != end - start {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incorrect range length",
+                ));
+            }
+            self.start = start;
+            self.bytes = bytes;
+        }
+        let offset = (self.at - self.start) as usize;
+        let read = (&self.bytes[offset..]).read(buf)?;
         self.at += read as u64;
         Ok(read)
     }
 }
 
-/// Only a partial answer: a whole file would be read into one buffer.
-fn partial(status: u16) -> Result<(), ureq::Error> {
-    match status {
-        206 => Ok(()),
-        _ => Err(ureq::Error::StatusCode(status)),
-    }
-}
-
-impl Seek for Ranges<'_> {
+impl<F> Seek for Ranges<F> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         let at = match to {
             SeekFrom::Start(at) => Some(at),
@@ -286,6 +320,61 @@ fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_matching_partial_response_can_fill_the_window() {
+        let reply = |status: u16, range: &str| {
+            ureq::http::Response::builder()
+                .status(status)
+                .header("Content-Range", range)
+                .body(ureq::Body::builder().data(b"abcd".to_vec()))
+                .unwrap()
+        };
+        let read = |response| partial(response, 4, 8, 8);
+        assert_eq!(read(reply(206, "bytes 4-7/8")).unwrap(), b"abcd");
+        assert!(read(reply(200, "bytes 4-7/8")).is_err());
+        assert!(read(reply(206, "bytes 0-3/8")).is_err());
+        assert!(read(reply(206, "bytes 4-7/9")).is_err());
+    }
+
+    #[test]
+    fn zip_seeks_reuse_the_tail_and_can_read_earlier_members() {
+        let data = (0..10000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut requests = Vec::new();
+        let mut reader = Ranges::new(data.len() as u64, |start, end| {
+            requests.push((start, end));
+            Ok(data[start as usize..end as usize].to_vec())
+        });
+        let mut buf = [0; 32];
+        for at in [9950, 9000, 8032, 0, 4090] {
+            reader.seek(SeekFrom::Start(at)).unwrap();
+            reader.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, data[at as usize..at as usize + buf.len()]);
+        }
+        reader.seek(SeekFrom::End(0)).unwrap();
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+        assert_eq!(requests, [(5904, 10000), (0, 4096), (4096, 8192)]);
+    }
+
+    #[test]
+    fn a_short_range_is_not_cached() {
+        let mut first = true;
+        let mut reader = Ranges::new(4, |start, end| {
+            assert_eq!((start, end), (0, 4));
+            Ok(if std::mem::take(&mut first) {
+                vec![1]
+            } else {
+                vec![2; 4]
+            })
+        });
+        let mut buf = [0; 4];
+        assert_eq!(
+            reader.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [2; 4]);
+    }
 
     #[test]
     fn checks_the_catalog_digest_before_opening_the_zip() {

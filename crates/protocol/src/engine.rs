@@ -84,7 +84,7 @@ pub enum Ownership {
 pub enum Handoff {
     /// No other host known yet: sent once one is.
     Pending,
-    /// Sent then; unanswered for [`CLAIM_WAIT`], we already owned them.
+    /// Sent then; unanswered for `CLAIM_WAIT`, we already owned them.
     Sent { at: Instant },
 }
 
@@ -136,7 +136,7 @@ impl fmt::Display for Ownership {
 
 /// What plays on this host, as the platform last reported it (a call over
 /// media). Its starts take the audio; a bud going into an ear while it plays
-/// can too ([`Engine::ear_take`]).
+/// can too (`Engine::ear_take`).
 #[derive(Debug, Clone, Copy, Default)]
 pub enum LocalAudio {
     #[default]
@@ -471,7 +471,7 @@ impl Engine {
     }
 
     /// An AACP session with `pods` opened: starts it from scratch but for a
-    /// known local MAC and, for the same pods within [`CARRY_OVER`], the
+    /// known local MAC and, for the same pods within `CARRY_OVER`, the
     /// display state ([`DeviceState::carried_over`]). Sends the handshake.
     pub fn connected(&mut self, pods: MacAddress, now: Instant) -> Vec<Effect> {
         let same = self.pods() == Some(pods);
@@ -1522,10 +1522,15 @@ impl Engine {
     /// that sends any, until its link drops.
     fn uarp_waits(&self) -> bool {
         let (offer, staged) = match &self.update {
-            Some(Update::Running(updater)) => (
-                updater.status().is_active() && !updater.is_up(),
-                matches!(updater.status(), UpdateStatus::Staged),
-            ),
+            Some(Update::Running(updater)) => {
+                let status = updater.status();
+                // Keep Sync out of an active transfer. The staging link
+                // still reports the old build until the case installs it.
+                if updater.is_up() && status.is_pending() {
+                    return false;
+                }
+                (status.is_active(), matches!(status, UpdateStatus::Staged))
+            }
             _ => (false, false),
         };
         let firmware = &self.state.firmware;
@@ -3451,6 +3456,37 @@ mod tests {
             assert!(e.update_status().is_some(), "shown until the next session");
             reconnect(&mut e, Duration::from_secs(5));
             assert_eq!(e.update_status(), None);
+        }
+
+        #[test]
+        fn staging_waits_for_a_new_link_to_check_the_installed_version() {
+            let mut e = engine();
+            e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), now());
+            feed(&mut e, LOCAL_ALONE);
+            // The catalog already identified this build, so the session
+            // still has its unused version query when staging completes.
+            e.state.firmware.reported = Some("71.2256000021000000.6663".into());
+            e.state.firmware.exact = "7.1.21".parse().ok();
+            settle(&mut e, now());
+            assert!(kinds(&e.tick(later())).is_empty());
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
+            let offer = e.package(request.download_id, Some(package()), later());
+            assert_eq!(kinds(&offer), [0x00, 0x01, 0x05]);
+            let offset = package().ftab().start;
+            let pull = [&[0, 1][..], &offset.to_be_bytes(), &[0, 4]].concat();
+            assert_eq!(kinds(&from_pods(&mut e, 6, &pull, later())), [0x07]);
+            let staged = from_pods(&mut e, 9, &[0, 1, 0, 1], later());
+            assert_eq!(kinds(&staged), [0x0f], "acknowledge without a new sync");
+            assert!(kinds(&e.tick(later() + WATCHDOG)).is_empty());
+            assert_eq!(e.update_status(), Some(UpdateStatus::Staged));
+
+            let delay = Duration::from_secs(1800);
+            reconnect(&mut e, delay);
+            let back = now() + delay;
+            e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), back);
+            feed_at(&mut e, LOCAL_ALONE, back);
+            settle(&mut e, back);
+            assert_eq!(kinds(&e.tick(back + UARP_SETTLE)), [0x00, 0x01, 0x03]);
         }
 
         #[test]

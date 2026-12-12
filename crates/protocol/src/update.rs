@@ -43,10 +43,9 @@ const DROPS: u8 = 3;
 pub enum Goal {
     /// Stage the image, for the case to install.
     Install,
-    /// Only hold the pods across a lid close, so the case tunnels through
-    /// the primary and can be asked its version (docs/case.md): never
-    /// staged (at most [`PROBE_CAP`] % served), withdrawn by
-    /// [`PROBE_LIMIT`] or once the case answered.
+    /// Keep the primary connected while the case reports its version
+    /// (docs/case.md). Serve at most 10% of FTAB and withdraw the offer
+    /// on the case reply or after three minutes, whichever comes first.
     ProbeCase,
 }
 
@@ -136,14 +135,14 @@ pub enum Failure {
     Refused(Refusal),
     /// The pods' processing notification, with its reason.
     Rejected(Rejection, u8),
-    /// Nothing asked for within [`WATCHDOG`] of the offer.
+    /// The transfer watchdog expired before the first data request.
     NotStarted,
-    /// No request for [`WATCHDOG`] mid-transfer.
+    /// The transfer watchdog expired between data requests.
     Stalled,
     /// The transport kept dropping, or stayed down.
     Lost,
     Cancelled,
-    /// Nothing at all came back within [`OFFER_ANSWER`] of the offer.
+    /// The offer timed out without a reply.
     NoAnswer,
     /// A case probe ran out of time without the case coming through.
     NoCase,
@@ -464,14 +463,16 @@ impl Updater {
 
     /// What's asked, from the package, as much as fits a message (the
     /// pods ask on from where it ends); an unknown asset or an offset past
-    /// the end gets [`UNKNOWN_ASSET`] (the pods then abandon). A probe
-    /// leaves requests past its cap unanswered.
+    /// the end gets [`UNKNOWN_ASSET`] (the pods then abandon). Case holds
+    /// leave requests at or past their cap unanswered.
     fn serve(&mut self, asset: u16, offset: u32, length: u16, now: Instant) -> Option<Vec<u8>> {
         let ftab = self.package.ftab();
         let cap = ftab.start + (ftab.end - ftab.start) / 100 * PROBE_CAP;
-        if let (Goal::ProbeCase, ASSET, true) = (self.goal, asset, offset >= cap) {
+        // Only a real install may read the entire firmware table.
+        let capped = self.goal != Goal::Install && asset == ASSET;
+        if capped && offset >= cap {
             if !self.holding {
-                tracing::info!(offset, "case probe: holding, nothing more served");
+                tracing::info!(offset, "case relay: holding, nothing more served");
                 self.holding = true;
                 self.watch(now);
             }
@@ -479,7 +480,15 @@ impl Updater {
         }
         let id = self.take_id();
         let data = match asset {
-            ASSET => self.package.read(offset, length.min(MAX_DATA)),
+            ASSET => {
+                let length = length.min(MAX_DATA);
+                let length = if capped {
+                    length.min(u16::try_from(cap - offset).unwrap_or(u16::MAX))
+                } else {
+                    length
+                };
+                self.package.read(offset, length)
+            }
             _ => None,
         };
         let Some(data) = data else {
@@ -503,6 +512,9 @@ impl Updater {
         if ftab.contains(&offset) {
             let served = u32::try_from(data.len()).unwrap_or(0);
             self.position = offset + served - ftab.start;
+        }
+        if capped && offset.saturating_add(data.len() as u32) >= cap {
+            self.holding = true;
         }
         if let Phase::Offered | Phase::Deferred = self.phase {
             tracing::info!(offset, length, "firmware update: the pods started pulling");
@@ -822,7 +834,9 @@ mod tests {
         assert_eq!(kinds(&updater.received(&request(0, 0x2c), now())), [0x07]);
         let cap = ftab.start + (ftab.end - ftab.start) / 100 * PROBE_CAP;
         let below = request(cap - 4, 4);
-        assert_eq!(kinds(&updater.received(&below, now())), [0x07]);
+        assert_eq!(served(&updater.received(&below, now())).len(), 4);
+        let crossing = request(cap - 3, 100);
+        assert_eq!(served(&updater.received(&crossing, now())).len(), 3);
         // Past that, nothing; the probe holds until its end, not the watchdog.
         let later = now() + WATCHDOG / 2;
         assert_eq!(kinds(&updater.received(&request(cap, 4), later)), []);
