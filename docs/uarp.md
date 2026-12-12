@@ -172,6 +172,41 @@ In a separate session the case offered `CRSH` (flags `0x008a`). The
 `CRSH` payload, 8,192 bytes at offset 116. The offer alone gives no
 date or cause for the crash.
 
+### A3122 after the update (observed, 12 December 2026)
+
+With both devices on 9B47, the A3063 primary and the A3122 on endpoint 1
+each answered version discovery with UARP 6. The earlier v5 case session
+used a different primary and case build. Negotiate each endpoint separately.
+
+**Offering the installed build.** A Linux test client offered each device
+its own unmodified 9B47 descriptor once, with the version set to the
+running `9.1.47.0`. It withdrew the earbud offer before lid closure.
+
+| Endpoint | Asset | Offer echo | Processing flags (`0x09`) | Data requests (`0x06`) |
+| --- | ---: | --- | --- | ---: |
+| A3063 primary | 1 | Exact | `0x0003` (abandoned) | 0 |
+| A3122 case | 7 | Exact | `0x0202` (denied, reason 2) | 0 |
+
+Both acknowledged withdrawal. Tags 5 and 6 read `9.1.47.0` and `0.0.0.0`
+before and after each offer. An exact `0x0d` echo alone is insufficient
+evidence of acceptance. These flags do not establish why either device
+stopped or whether the case compared versions.
+
+**Two outstanding information requests.** In two read-only sessions the
+client sent tag 5 followed by tag 6, either waiting for tag 5 first or
+sending both before reading replies. It checked the endpoint, status,
+tag, length and version of each reply. All 48 pairs completed.
+
+| Endpoint | Pairs per mode | Median sequential | Median back-to-back |
+| --- | ---: | ---: | ---: |
+| A3063, lid open | 16 | 75.8 ms | 30.4 ms |
+| A3122 via A3063, lid closed | 8 | 189.6 ms | 87.0 ms |
+
+Times cover the first send through validation of both replies. The order
+of the two modes was reversed in the second session. These reads are
+host-initiated. During a firmware transfer the accessory chooses when
+to issue its next `0x06`. The client sent no unsolicited firmware data.
+
 ## Calvados (controller side)
 
 `protocol::{uarp, superbinary, update}` and the engine (AGENTS.md has the
