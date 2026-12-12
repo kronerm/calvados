@@ -1,0 +1,6 @@
+# A3122 hardware observation, 9 December 2026. The original log preserved
+# the inner UARP message and downstream ID. Outer IDs below are synthetic.
+# Only discovery and the public MTIC descriptor from that session are included.
+reset
+rx 001b000c0001000100020004000200000005
+rx 001b0026000200010005001e00044d544943000a0001000000080000000100000022000000000000210f0010

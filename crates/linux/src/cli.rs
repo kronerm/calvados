@@ -15,6 +15,9 @@ use crate::dbus::{self, WireComponent, WirePeerUpdate, WireUpdate};
 
 const USAGE: &str = "\
 usage: calvados                      run the daemon
+       calvados daemon-rap PEER CASE_ZIP     observe a selected A3122 session
+       calvados daemon-case-9b47 PEER CASE_ZIP BUDS_ZIP
+                                    offer stock 9B47 to an identified A3122
        calvados watch                print the state as JSON, one line per change
        calvados set auto-switch|auto-connect on|off|toggle
        calvados set noise anc|transparency|adaptive|next
@@ -32,6 +35,12 @@ usage: calvados                      run the daemon
        calvados firmware status     the firmware, the latest release, an update
        calvados firmware update     update the AirPods to the latest release
        calvados firmware cancel     stop an update
+       calvados firmware replay-rose     summarize UARP messages from stdin offline
+       calvados firmware inspect-rap-response FILE   inspect a saved TSS response offline
+       calvados firmware replay-rap-reply REQUEST_ASSET TSS_RESPONSE PARENT_ID
+                                    replay a saved ROSE exchange offline
+       calvados firmware check-case-runtime    check the installed signing helpers offline
+       calvados firmware check-case-9b47 ZIP   check the A3122 archive offline
        calvados firmware try-probe-case
                                     ask the case its version through a bud
                                     (needs a newer release; never installs)";
@@ -87,6 +96,54 @@ trait Calvados {
 
 pub async fn run(args: &[String]) -> anyhow::Result<()> {
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if args == ["firmware", "replay-rose"] {
+        return crate::rose_trace::replay(std::io::stdin().lock(), std::io::stdout().lock());
+    }
+    if args.starts_with(&["firmware", "inspect-rap-response"]) {
+        let ["firmware", "inspect-rap-response", path] = args[..] else {
+            anyhow::bail!("usage: calvados firmware inspect-rap-response FILE");
+        };
+        let ticket = firmware_fetch::read_rap_ticket(saved_file(path)?)?;
+        println!(
+            "Rap,Ticket: {} bytes (signature and device binding unverified)",
+            ticket.len()
+        );
+        return Ok(());
+    }
+    if args.starts_with(&["firmware", "replay-rap-reply"]) {
+        let ["firmware", "replay-rap-reply", request, response, parent] = args[..] else {
+            anyhow::bail!(
+                "usage: calvados firmware replay-rap-reply REQUEST_ASSET TSS_RESPONSE PARENT_ID"
+            );
+        };
+        let report = firmware_fetch::replay_rap_reply(
+            saved_file(request)?,
+            saved_file(response)?,
+            parent.parse::<u16>()?,
+        )?;
+        println!(
+            "IM4M reply replayed: {} ticket bytes, {} SuperBinary bytes (signature and device binding unverified)",
+            report.ticket_bytes, report.reply_bytes
+        );
+        return Ok(());
+    }
+    if let ["firmware", "check-case-9b47", path] = args[..] {
+        let package = firmware_fetch::a3122_9b47_archive(std::path::Path::new(path))?;
+        println!("Verified Apple A3122 9B47 archive ({})", package.version());
+        let requirements = package.case_ticket_requirements()?;
+        for (tag, prefix) in &requirements {
+            println!(
+                "{} requires an Apple {prefix} ticket",
+                String::from_utf8_lossy(tag)
+            );
+        }
+        if !requirements.is_empty() {
+            println!(
+                "The live case update also needs a case-originated IM4M challenge and an Apple Rap response"
+            );
+        }
+        return Ok(());
+    }
     let bus = zbus::Connection::session().await?;
     // Uncached: every read asks the daemon, so nothing lags a signal.
     let proxy = CalvadosProxy::builder(&bus)
@@ -132,6 +189,17 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
         ["firmware", "try-probe-case"] => probe_case(&bus, &proxy).await,
         _ => anyhow::bail!("{USAGE}"),
     }
+}
+
+/// Firmware replay commands only consume bounded, local regular files.
+fn saved_file(path: &str) -> anyhow::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let input = std::fs::File::options()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    anyhow::ensure!(input.metadata()?.is_file(), "expected a saved regular file");
+    Ok(input)
 }
 
 /// `on`, `off`, or `toggle` (`current` is only awaited for that).

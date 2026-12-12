@@ -84,7 +84,7 @@ pub enum Ownership {
 pub enum Handoff {
     /// No other host known yet: sent once one is.
     Pending,
-    /// Sent then; unanswered for [`CLAIM_WAIT`], we already owned them.
+    /// Sent then; unanswered for `CLAIM_WAIT`, we already owned them.
     Sent { at: Instant },
 }
 
@@ -136,7 +136,7 @@ impl fmt::Display for Ownership {
 
 /// What plays on this host, as the platform last reported it (a call over
 /// media). Its starts take the audio; a bud going into an ear while it plays
-/// can too ([`Engine::ear_take`]).
+/// can too (`Engine::ear_take`).
 #[derive(Debug, Clone, Copy, Default)]
 pub enum LocalAudio {
     #[default]
@@ -236,6 +236,7 @@ pub struct Engine {
     local_audio: LocalAudio,
     /// This host's firmware update; kept across sessions with the same pods.
     update: Option<Update>,
+    download_id: u64,
     /// The pods whose crash logs this run kept: fetching doesn't clear
     /// them, and they're announced again every session.
     crash_logs_kept: Option<MacAddress>,
@@ -312,6 +313,8 @@ impl Session {
             uarp: Uarp {
                 hold: Some(now + UARP_SETTLE),
                 query: VersionQuery::Due,
+                identify_case: false,
+                verify_relay_version: false,
                 id: 0,
             },
             told: None,
@@ -361,17 +364,40 @@ struct Uarp {
     /// frame reaching a bud that isn't primary aborts it).
     hold: Option<Instant>,
     query: VersionQuery,
+    /// Request the downstream model on this explicitly selected connection.
+    identify_case: bool,
+    verify_relay_version: bool,
     /// For the engine's own messages (the updater counts its own).
     id: u16,
+}
+
+impl Uarp {
+    fn next_id(&mut self) -> u16 {
+        self.id = self.id.wrapping_add(1).max(1);
+        self.id
+    }
 }
 
 /// The session's running-version query.
 #[derive(Debug, Clone, Copy)]
 enum VersionQuery {
     Due,
+    /// A selected case controller still has to write the request to its socket.
+    Queued,
     Sent,
     /// Its answer, for hosts that join.
     Answered(ExactVersion),
+}
+
+/// A successful preparation binds one platform download to one catalog release.
+/// Return its ID to [`Engine::package`] even when the fetch fails: cancellation
+/// or a new connection may have started another download in the meantime.
+#[derive(Debug)]
+#[cfg_attr(test, derive(PartialEq))]
+pub struct PreparedUpdate {
+    pub download_id: u64,
+    pub release: Release,
+    pub effects: Vec<Effect>,
 }
 
 /// This host's firmware update.
@@ -385,14 +411,6 @@ enum Update {
 }
 
 impl Update {
-    /// Done or failed (a refusal included): nothing left to resume.
-    fn is_over(&self) -> bool {
-        matches!(
-            self.status(),
-            UpdateStatus::Done(_) | UpdateStatus::Failed(_)
-        )
-    }
-
     fn status(&self) -> UpdateStatus {
         match self {
             Self::Downloading(..) => UpdateStatus::Downloading,
@@ -467,7 +485,7 @@ impl Engine {
     }
 
     /// An AACP session with `pods` opened: starts it from scratch but for a
-    /// known local MAC and, for the same pods within [`CARRY_OVER`], the
+    /// known local MAC and, for the same pods within `CARRY_OVER`, the
     /// display state ([`DeviceState::carried_over`]). Sends the handshake.
     pub fn connected(&mut self, pods: MacAddress, now: Instant) -> Vec<Effect> {
         let same = self.pods() == Some(pods);
@@ -500,9 +518,56 @@ impl Engine {
         self.update = self
             .update
             .take()
-            .filter(|update| same && !update.is_over());
+            .filter(|update| same && update.status().is_pending());
         self.link = Link::Up(Session::new(pods, now));
         vec![Effect::Send(handshake())]
+    }
+
+    /// Include the public model field in downstream discovery for this connection.
+    /// A new connection always starts with the normal version-only discovery.
+    pub fn set_case_model_query(&mut self, enabled: bool) {
+        if let Some(session) = self.session_mut() {
+            session.uarp.identify_case = enabled;
+        }
+    }
+
+    /// Direct tag 5 on this connection and primary role. Peer news and
+    /// downstream replies cannot establish the primary's running version.
+    pub fn relay_primary_version(&self) -> Option<ExactVersion> {
+        let uarp = &self.session()?.uarp;
+        match uarp.query {
+            VersionQuery::Answered(version) if uarp.identify_case => Some(version),
+            _ => None,
+        }
+    }
+
+    /// Confirm the direct tag 5 query was written on this route. A buffered
+    /// answer in the datagram that queued it cannot answer that request.
+    pub fn case_message_sent(&mut self, message: &[u8]) {
+        if matches!(message, [0, 3, 0, 4, _, _, 0, 0, 0, 5])
+            && let Some(session) = self.session_mut()
+            && matches!(session.uarp.query, VersionQuery::Queued)
+        {
+            session.uarp.query = VersionQuery::Sent;
+        }
+    }
+
+    /// Check a DIS firmware revision against the primary even after a short
+    /// reconnect for which the engine has retained the last display version.
+    pub fn request_relay_primary_version(&mut self, now: Instant) -> Vec<Effect> {
+        if let Some(session) = self.session_mut() {
+            session.uarp.verify_relay_version = true;
+        }
+        self.settle_uarp(now)
+    }
+
+    /// Reserve an outer UARP message ID for an explicitly selected case
+    /// session. The caller must send its relayed message on this connection.
+    pub fn next_case_message_id(&mut self, now: Instant) -> Option<u16> {
+        if !self.uarp_ready(now) {
+            return None;
+        }
+        Some(self.session_mut()?.uarp.next_id())
     }
 
     /// The AACP session ended. Unless both buds were put away (the case
@@ -1387,7 +1452,7 @@ impl Engine {
         &mut self,
         release: Option<Release>,
         goal: Goal,
-    ) -> Result<Vec<Effect>, Refusal> {
+    ) -> Result<PreparedUpdate, Refusal> {
         let release = self.may_update(release, goal).inspect_err(|&refusal| {
             // Shown as the update's status on both UIs, like a failure, when
             // there's something to do about it; not over a running update,
@@ -1398,21 +1463,100 @@ impl Engine {
         })?;
         tracing::info!(%release, ?goal, "firmware update: fetching the package");
         self.latest = Some(release.clone());
-        self.update = Some(Update::Downloading(release, goal));
+        self.download_id += 1;
+        self.update = Some(Update::Downloading(release.clone(), goal));
         if let Some(session) = self.session_mut() {
             session.told = None;
         }
-        Ok(self.tell_update(UpdateStatus::Downloading))
+        Ok(PreparedUpdate {
+            download_id: self.download_id,
+            release,
+            effects: self.tell_update(UpdateStatus::Downloading),
+        })
+    }
+
+    /// Begin the deliberately incomplete earbud offer that keeps the primary
+    /// connected across a lid close. The caller supplies a verified Pro 3
+    /// package; the bumped version is never stageable and only the first
+    /// tenth of its FTAB can be served. The separate case transfer owns its
+    /// own asset and must cancel this hold when it ends.
+    pub fn start_case_relay_hold(
+        &mut self,
+        package: &Package,
+        now: Instant,
+    ) -> Result<Vec<Effect>, Refusal> {
+        self.start_relay_hold(package, None, now)
+    }
+
+    /// The DIS model identifies the paired product. Confirm its reported
+    /// firmware train against the current primary before offering its shared image.
+    pub fn start_gatt_case_relay_hold(
+        &mut self,
+        package: &Package,
+        model: &str,
+        firmware: crate::firmware::Version,
+        now: Instant,
+    ) -> Result<Vec<Effect>, Refusal> {
+        if self.relay_primary_version().map(ExactVersion::major_minor) != Some(firmware) {
+            return Err(Refusal::VersionUnknown);
+        }
+        self.start_relay_hold(package, Some(model), now)
+    }
+
+    fn start_relay_hold(
+        &mut self,
+        package: &Package,
+        gatt_model: Option<&str>,
+        now: Instant,
+    ) -> Result<Vec<Effect>, Refusal> {
+        if !self.is_connected() {
+            return Err(Refusal::NotConnected);
+        }
+        if !matches!(
+            gatt_model.or(self.state.firmware.model.as_deref()),
+            Some("A3063" | "A3064" | "A3065")
+        ) {
+            return Err(Refusal::WrongModel);
+        }
+        if self.update_status().is_some_and(UpdateStatus::is_pending) {
+            return Err(Refusal::Running);
+        }
+        let release = Release {
+            version: package.version(),
+            archive_sha256: None,
+            build: String::new(),
+            package: None,
+            id: None,
+        };
+        self.may_start(&release, Goal::HoldCaseRelay)?;
+        let held = package.clone().bumped();
+        tracing::info!(offered = %held.version(), "case relay: holding the primary without staging it");
+        self.update = Some(Update::Running(Updater::new(
+            held,
+            Goal::HoldCaseRelay,
+            now,
+        )));
+        if let Some(session) = self.session_mut() {
+            session.told = None;
+        }
+        let told = self.tell_update(UpdateStatus::Offered);
+        Ok(told.into_iter().chain(self.settle_uarp(now)).collect())
+    }
+
+    /// True only after the primary has pulled up to the non-stageable cap.
+    pub fn case_relay_hold_ready(&self) -> bool {
+        matches!(&self.update, Some(Update::Running(updater)) if updater.case_relay_hold_ready())
     }
 
     fn may_update(&self, release: Option<Release>, goal: Goal) -> Result<Release, Refusal> {
+        // Preserve the operation across reconnects and while the case applies it.
+        if self.update_status().is_some_and(UpdateStatus::is_pending) {
+            return Err(Refusal::Running);
+        }
         if !self.is_connected() {
             return Err(Refusal::NotConnected);
         }
         let release = release.ok_or(Refusal::NoRelease)?;
-        if self.update_status().is_some_and(UpdateStatus::is_active) {
-            return Err(Refusal::Running);
-        }
         self.may_start(&release, goal).map(|()| release)
     }
 
@@ -1422,14 +1566,14 @@ impl Engine {
         let peer_running = self
             .state
             .peer_update
-            .is_some_and(|peer| peer.status.is_active());
+            .is_some_and(|peer| peer.status.is_pending());
         if !self.is_connected() {
             Err(Refusal::NotConnected)
         } else if peer_running {
             Err(Refusal::PeerRunning)
         } else {
             match (update::check(&self.state, release), goal) {
-                (Err(Refusal::NotNewer), Goal::ProbeCase) => Ok(()),
+                (Err(Refusal::NotNewer), Goal::ProbeCase | Goal::HoldCaseRelay) => Ok(()),
                 (checked, _) => checked,
             }
         }
@@ -1437,7 +1581,15 @@ impl Engine {
 
     /// The package [`Engine::prepare_update`] asked for, `None` when it
     /// couldn't be had: checked again, then offered.
-    pub fn package(&mut self, package: Option<Package>, now: Instant) -> Vec<Effect> {
+    pub fn package(
+        &mut self,
+        download_id: u64,
+        package: Option<Package>,
+        now: Instant,
+    ) -> Vec<Effect> {
+        if self.download_id != download_id {
+            return Vec::new();
+        }
         let Some(Update::Downloading(release, goal)) = &self.update else {
             return Vec::new();
         };
@@ -1457,7 +1609,8 @@ impl Engine {
                     .map(|()| package)
             })
             .map(|package| match goal {
-                Goal::ProbeCase if self.state.firmware.older_than(&release) != Some(true) => {
+                Goal::ProbeCase | Goal::HoldCaseRelay
+                    if self.state.firmware.older_than(&release) != Some(true) => {
                     let bumped = package.bumped();
                     tracing::info!(offered = %bumped.version(), "case probe: nothing newer, offering the latest as the next release");
                     bumped
@@ -1504,16 +1657,22 @@ impl Engine {
     /// that sends any, until its link drops.
     fn uarp_waits(&self) -> bool {
         let (offer, staged) = match &self.update {
-            Some(Update::Running(updater)) => (
-                updater.status().is_active() && !updater.is_up(),
-                matches!(updater.status(), UpdateStatus::Staged),
-            ),
+            Some(Update::Running(updater)) => {
+                let status = updater.status();
+                // Keep Sync out of an active transfer. The staging link
+                // still reports the old build until the case installs it.
+                if updater.is_up() && status.is_pending() {
+                    return false;
+                }
+                (status.is_active(), matches!(status, UpdateStatus::Staged))
+            }
             _ => (false, false),
         };
         let firmware = &self.state.firmware;
-        let ask = firmware.exact.is_none()
-            && (staged || firmware.reported.is_none())
-            && self.state.sole_host().is_some();
+        let verify_relay = self.session().is_some_and(|s| s.uarp.verify_relay_version);
+        let ask =
+            (verify_relay || staged || (firmware.exact.is_none() && firmware.reported.is_none()))
+                && self.state.sole_host().is_some();
         offer
             || self
                 .session()
@@ -1539,7 +1698,11 @@ impl Engine {
         }
         tracing::info!("asking the pods for their exact firmware");
         if let Some(session) = self.session_mut() {
-            session.uarp.query = VersionQuery::Sent;
+            session.uarp.query = if session.uarp.identify_case {
+                VersionQuery::Queued
+            } else {
+                VersionQuery::Sent
+            };
         }
         uarp::running_version_query()
             .iter()
@@ -1629,12 +1792,16 @@ impl Engine {
     fn primary_changes(&mut self, now: Instant) -> Vec<Effect> {
         if let Some(session) = self.session_mut() {
             session.uarp.hold = Some(now + UARP_SETTLE);
+            if session.uarp.identify_case {
+                session.uarp.query = VersionQuery::Due;
+                session.uarp.verify_relay_version = false;
+            }
         }
         self.with_updater(|updater| {
-            if !updater.is_up() {
+            if !updater.is_up() && updater.goal() != Goal::HoldCaseRelay {
                 return Vec::new();
             }
-            tracing::info!("the primary bud changes: the update waits");
+            tracing::info!("firmware update: primary bud changed");
             updater.down(now)
         })
     }
@@ -1645,7 +1812,16 @@ impl Engine {
     fn uarp_received(&mut self, message: &[u8], now: Instant) -> Vec<Effect> {
         match Received::parse(message) {
             Some(Received::RunningVersion(exact)) => {
-                if let Some(session) = self.session_mut() {
+                let ready = self.uarp_ready(now);
+                if let Some(session) = self.session_mut()
+                    && (!session.uarp.identify_case
+                        || (ready
+                            && matches!(
+                                session.uarp.query,
+                                VersionQuery::Sent | VersionQuery::Answered(_)
+                            )
+                            && uarp::active_version_reply(message).is_some()))
+                {
                     session.uarp.query = VersionQuery::Answered(exact);
                 }
                 self.running_firmware(exact)
@@ -1658,21 +1834,21 @@ impl Engine {
                 let Some(session) = self.session_mut() else {
                     return Vec::new();
                 };
-                session.uarp.id = session.uarp.id.wrapping_add(1);
-                let ack = Message::DownstreamAddedAck { id }.encode(session.uarp.id);
+                let ack = Message::DownstreamAddedAck { id }.encode(session.uarp.next_id());
                 // The case tunnels through the primary only while we hold the
                 // pods across a lid close: ask its version (docs/case.md).
+                let identify_case = id == uarp::CASE && session.uarp.identify_case;
                 let query = (id == uarp::CASE)
                     .then(uarp::running_version_query)
                     .into_iter()
                     .flatten()
+                    .chain(identify_case.then(uarp::case_model_query))
                     .map(|message| {
-                        session.uarp.id = session.uarp.id.wrapping_add(1);
                         Message::Relay {
                             downstream: id,
                             message: &message,
                         }
-                        .encode(session.uarp.id)
+                        .encode(session.uarp.next_id())
                     });
                 std::iter::once(ack)
                     .chain(query)
@@ -1683,10 +1859,31 @@ impl Engine {
                 downstream,
                 message,
             }) => {
+                if downstream == uarp::CASE
+                    && let Some(offer) = uarp::case_transfer::Im4mOffer::parse_inner(message)
+                {
+                    // This engine observes the case. Only the owner of a case
+                    // transfer can acknowledge its offers.
+                    tracing::info!(
+                        asset = offer.asset(),
+                        length = offer.length(),
+                        "UARP: case offered IM4M"
+                    );
+                    return Vec::new();
+                }
                 let received = Received::parse(message);
                 match received {
+                    Some(Received::VersionResponse { status, version })
+                        if downstream == uarp::CASE =>
+                    {
+                        tracing::info!(status, version, "UARP: case protocol discovery reply");
+                    }
                     Some(Received::RunningVersion(exact)) if downstream == uarp::CASE => {
                         tracing::info!(%exact, "UARP: the case's firmware");
+                    }
+                    // Dynamic data from the case can contain signing parameters.
+                    _ if downstream == uarp::CASE => {
+                        tracing::debug!(bytes = message.len(), "UARP: case message")
                     }
                     received => tracing::info!(
                         downstream,
@@ -1695,11 +1892,11 @@ impl Engine {
                         "UARP: from downstream"
                     ),
                 }
-                // The version query's last answer ends a probe.
-                let answered = matches!(
-                    received,
-                    Some(Received::RunningVersion(_) | Received::Other { kind: 4 })
-                );
+                // A model reply can arrive before the version reply. Only
+                // information tag 5 finishes the case-version probe.
+                let answered = matches!(received, Some(Received::RunningVersion(_)))
+                    || (matches!(received, Some(Received::Other { kind: 4 }))
+                        && message.get(8..12) == Some(&5u32.to_be_bytes()[..]));
                 let probing = self
                     .updater()
                     .is_some_and(|updater| matches!(updater.goal(), Goal::ProbeCase));
@@ -1785,7 +1982,7 @@ impl Engine {
             VersionQuery::Answered(exact) => Some(exact),
             // Asked in an earlier session.
             VersionQuery::Due => self.state.firmware.exact,
-            VersionQuery::Sent => None,
+            VersionQuery::Queued | VersionQuery::Sent => None,
         });
         queried
             .map(News::Firmware)
@@ -3068,6 +3265,7 @@ mod tests {
                 version: version.parse().ok()?,
                 build: String::new(),
                 package: None,
+                archive_sha256: None,
                 id: None,
             })
         }
@@ -3178,8 +3376,8 @@ mod tests {
         }
 
         fn running(e: &mut Engine) {
-            e.prepare_update(release(), Goal::Install).unwrap();
-            let fx = e.package(Some(package()), later());
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
+            let fx = e.package(request.download_id, Some(package()), later());
             assert_eq!(told(&fx), [News::Update(UpdateStatus::Offered)]);
             assert_eq!(kinds(&fx), [0x00, 0x01, 0x05], "offered at once");
         }
@@ -3233,14 +3431,92 @@ mod tests {
         }
 
         #[test]
+        fn case_model_query_is_opt_in_for_one_connection_and_endpoint() {
+            let mut e = ready();
+            e.set_case_model_query(true);
+            let fx = from_pods(&mut e, 0x17, &[0, 1], later());
+            let messages = uarp(&fx);
+            assert_eq!(messages.len(), 5);
+            // Downstream 1, information request ID 4, public model field 2.
+            assert_eq!(&messages[4][6..], &[0, 1, 0, 3, 0, 4, 0, 4, 0, 0, 0, 2]);
+            assert_eq!(kinds(&from_pods(&mut e, 0x17, &[0, 2], later())), [0x18]);
+            let peer = e.pods().unwrap();
+            e.connected(peer, later());
+            assert!(!e.session().unwrap().uarp.identify_case);
+        }
+
+        #[test]
+        fn case_message_ids_share_discovery_counter_and_reset_with_session() {
+            let mut opening = engine();
+            assert_eq!(opening.next_case_message_id(now()), None);
+            opening.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), now());
+            settle(&mut opening, now());
+            assert_eq!(
+                opening.next_case_message_id(now()),
+                None,
+                "settle hold is active"
+            );
+
+            let mut e = ready();
+            e.set_case_model_query(true);
+            let messages = uarp(&from_pods(&mut e, 0x17, &[0, 1], later()));
+            let ids = messages
+                .iter()
+                .map(|message| u16::from_be_bytes([message[4], message[5]]))
+                .collect::<Vec<_>>();
+            assert_eq!(ids, [1, 2, 3, 4, 5]);
+            assert_eq!(e.next_case_message_id(later()), Some(6));
+            let other = uarp(&from_pods(&mut e, 0x17, &[0, 2], later()));
+            assert_eq!(&other[0][4..6], &7u16.to_be_bytes());
+
+            let peer = e.pods().unwrap();
+            e.disconnected(later());
+            assert_eq!(e.next_case_message_id(later()), None);
+            e.connected(peer, later());
+            assert_eq!(e.next_case_message_id(later()), None);
+            e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), later());
+            settle(&mut e, later());
+            assert_eq!(e.next_case_message_id(later() + UARP_SETTLE), Some(1));
+            e.session_mut().unwrap().uarp.id = u16::MAX;
+            assert_eq!(e.next_case_message_id(later() + UARP_SETTLE), Some(1));
+        }
+
+        #[test]
+        fn case_message_id_waits_for_primary_change_to_settle() {
+            let mut e = ready();
+            assert_eq!(e.next_case_message_id(later()), Some(1));
+            e.handle(
+                Packet::PrimaryBud(PrimaryBud {
+                    bud: Bud::Right,
+                    active: true,
+                    peer: true,
+                }),
+                later(),
+            );
+            assert_eq!(e.next_case_message_id(later()), None);
+            assert_eq!(e.next_case_message_id(later() + UARP_SETTLE), Some(2));
+        }
+
+        #[test]
         fn a_case_probe_ends_once_the_case_answered() {
             let mut e = ready();
-            e.prepare_update(release(), Goal::ProbeCase).unwrap();
+            e.set_case_model_query(true);
+            let request = e.prepare_update(release(), Goal::ProbeCase).unwrap();
             assert_eq!(
-                kinds(&e.package(Some(package()), later())),
+                kinds(&e.package(request.download_id, Some(package()), later())),
                 [0x00, 0x01, 0x05]
             );
             from_pods(&mut e, 0x17, &[0, 1], later());
+            let model = [
+                &[0, 4, 0, 16, 0, 4, 0, 0, 0, 0, 0, 2, 0, 0, 0, 6][..],
+                b"A3122\0",
+            ]
+            .concat();
+            let fx = from_pods(&mut e, 0x1b, &[&[0, 1][..], &model].concat(), later());
+            assert!(
+                fx.is_empty(),
+                "the model reply cannot finish a version probe"
+            );
             // The case's version: its information response, relayed.
             let info = [
                 &[0, 4, 0, 26, 0, 3, 0, 0, 0, 0, 0, 5, 0, 0, 0, 16][..],
@@ -3256,6 +3532,82 @@ mod tests {
         }
 
         #[test]
+        fn case_relay_hold_requires_a_pro_3_earbud_model() {
+            let package = package();
+            for model in ["A3063", "A3064", "A3065"] {
+                let mut e = ready();
+                e.state.firmware.model = Some(model.into());
+                assert!(
+                    e.start_case_relay_hold(&package, later()).is_ok(),
+                    "{model}"
+                );
+            }
+            for model in [None, Some("A3048"), Some("A3122"), Some("A9999")] {
+                let mut e = ready();
+                e.state.firmware.model = model.map(str::to_owned);
+                assert_eq!(
+                    e.start_case_relay_hold(&package, later()),
+                    Err(Refusal::WrongModel),
+                    "{model:?}"
+                );
+            }
+        }
+
+        #[test]
+        fn case_relay_hold_is_explicit_and_survives_the_case_version_reply() {
+            let mut e = ready();
+            e.state.firmware.model = Some("A3064".into());
+            let fx = e.start_case_relay_hold(&package(), later()).unwrap();
+            assert_eq!(kinds(&fx), [0x00, 0x01, 0x05]);
+            let offer = &uarp(&fx)[2];
+            assert_eq!(&offer[22..26], &349u32.to_be_bytes());
+            assert!(!e.case_relay_hold_ready());
+
+            let cap = package().ftab().start;
+            let request = [
+                &1u16.to_be_bytes()[..],
+                &cap.to_be_bytes(),
+                &4u16.to_be_bytes(),
+            ]
+            .concat();
+            from_pods(&mut e, 0x06, &request, later());
+            assert!(!e.case_relay_hold_ready(), "the offer needs an echo");
+            from_pods(&mut e, 0x0d, &[0, 0, 0, 0, 0, 1, 0, 1], later());
+            assert!(e.case_relay_hold_ready());
+
+            let info = [
+                &[0, 4, 0, 26, 0, 3, 0, 0, 0, 0, 0, 5, 0, 0, 0, 16][..],
+                &[0; 16],
+            ]
+            .concat();
+            let fx = from_pods(&mut e, 0x1b, &[&[0, 1][..], &info].concat(), later());
+            assert!(
+                kinds(&fx).is_empty(),
+                "the case version cannot cancel this hold"
+            );
+            assert!(e.case_relay_hold_ready());
+            assert_eq!(kinds(&e.cancel_update()), [0x0c]);
+            assert!(!e.case_relay_hold_ready());
+        }
+
+        #[test]
+        fn a_case_im4m_offer_is_passive_during_an_earbud_update() {
+            let mut e = ready();
+            running(&mut e);
+            let inner = [
+                &[0, 5, 0, 30, 0, 17][..], // Asset Available
+                b"IM4M",
+                &[0, 2, 0, 1], // dynamic asset, same ID as the earbud update
+                &[0; 16],
+                &[0, 0, 4, 0, 0, 1], // 1024 bytes in one payload
+            ]
+            .concat();
+            let relay = [&uarp::CASE.to_be_bytes()[..], &inner].concat();
+            assert!(from_pods(&mut e, 0x1b, &relay, later()).is_empty());
+            assert_eq!(e.update_status(), Some(UpdateStatus::Offered));
+        }
+
+        #[test]
         fn a_case_probe_offers_the_latest_as_the_next_release() {
             let mut e = ready();
             e.state.firmware.exact = "9.0.348".parse().ok();
@@ -3263,8 +3615,8 @@ mod tests {
                 e.prepare_update(release(), Goal::Install).err(),
                 Some(Refusal::NotNewer)
             );
-            e.prepare_update(release(), Goal::ProbeCase).unwrap();
-            let offer = uarp(&e.package(Some(package()), later()))
+            let request = e.prepare_update(release(), Goal::ProbeCase).unwrap();
+            let offer = uarp(&e.package(request.download_id, Some(package()), later()))
                 .into_iter()
                 .find(|message| message[1] == 0x05)
                 .unwrap();
@@ -3299,7 +3651,7 @@ mod tests {
             e.disconnected(later());
             e.connected(mac(PODS), back);
             e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), back);
-            feed_at(&mut e, CONNECTED_DEVICES, back);
+            feed_at(&mut e, LOCAL_ALONE, back);
             settle(&mut e, back);
             assert_eq!(kinds(&e.tick(back + UARP_SETTLE)), []);
             assert_eq!(e.state().firmware.exact, "9.0.348".parse().ok());
@@ -3350,6 +3702,24 @@ mod tests {
         }
 
         #[test]
+        fn a_cancelled_download_cannot_finish_a_new_request() {
+            let mut e = ready();
+            let old = e
+                .prepare_update(release(), Goal::Install)
+                .unwrap()
+                .download_id;
+            e.cancel_update();
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
+            assert!(e.package(old, None, later()).is_empty());
+            assert!(e.package(old, Some(package()), later()).is_empty());
+            assert_eq!(e.update_status(), Some(UpdateStatus::Downloading));
+            assert!(
+                !e.package(request.download_id, Some(package()), later())
+                    .is_empty()
+            );
+        }
+
+        #[test]
         fn only_pods_ready_for_it_are_updated() {
             let mut e = ready();
             assert_eq!(
@@ -3378,7 +3748,7 @@ mod tests {
                 Err(Refusal::NotConnected)
             );
             let mut e = ready();
-            let fx = e.prepare_update(release(), Goal::Install).unwrap();
+            let fx = e.prepare_update(release(), Goal::Install).unwrap().effects;
             assert_eq!(told(&fx), [News::Update(UpdateStatus::Downloading)]);
             assert_eq!(
                 e.prepare_update(release(), Goal::Install),
@@ -3418,8 +3788,40 @@ mod tests {
         }
 
         #[test]
+        fn staging_waits_for_a_new_link_to_check_the_installed_version() {
+            let mut e = engine();
+            e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), now());
+            feed(&mut e, LOCAL_ALONE);
+            // The catalog already identified this build, so the session
+            // still has its unused version query when staging completes.
+            e.state.firmware.reported = Some("71.2256000021000000.6663".into());
+            e.state.firmware.exact = "7.1.21".parse().ok();
+            settle(&mut e, now());
+            assert!(kinds(&e.tick(later())).is_empty());
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
+            let offer = e.package(request.download_id, Some(package()), later());
+            assert_eq!(kinds(&offer), [0x00, 0x01, 0x05]);
+            let offset = package().ftab().start;
+            let pull = [&[0, 1][..], &offset.to_be_bytes(), &[0, 4]].concat();
+            assert_eq!(kinds(&from_pods(&mut e, 6, &pull, later())), [0x07]);
+            let staged = from_pods(&mut e, 9, &[0, 1, 0, 1], later());
+            assert_eq!(kinds(&staged), [0x0f], "acknowledge without a new sync");
+            assert!(kinds(&e.tick(later() + WATCHDOG)).is_empty());
+            assert_eq!(e.update_status(), Some(UpdateStatus::Staged));
+
+            let delay = Duration::from_secs(1800);
+            reconnect(&mut e, delay);
+            let back = now() + delay;
+            e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), back);
+            feed_at(&mut e, LOCAL_ALONE, back);
+            settle(&mut e, back);
+            assert_eq!(kinds(&e.tick(back + UARP_SETTLE)), [0x00, 0x01, 0x03]);
+        }
+
+        #[test]
         fn an_update_runs_until_staged_and_tells_the_peer() {
             let mut e = ready();
+            running_version(&mut e, [7, 1, 21]);
             running(&mut e);
             let ftab = package().ftab();
             let request = [&[0, 1][..], &ftab.start.to_be_bytes(), &[0, 4]].concat();
@@ -3436,14 +3838,26 @@ mod tests {
             assert_eq!(kinds(&fx), [0x0f]);
             assert_eq!(told(&fx), [News::Update(UpdateStatus::Staged)]);
             assert_eq!(e.update_status(), Some(UpdateStatus::Staged));
+            assert_eq!(
+                e.prepare_update(release(), Goal::Install),
+                Err(Refusal::Running)
+            );
+            assert_eq!(e.update_status(), Some(UpdateStatus::Staged));
             // The lid closed, the pods came back on the new firmware.
             reconnect(&mut e, Duration::from_secs(1800));
             let back = now() + Duration::from_secs(1800);
             e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), back);
-            feed(&mut e, CONNECTED_DEVICES);
+            feed_at(&mut e, CONNECTED_DEVICES, back);
             settle(&mut e, back);
-            assert_eq!(kinds(&e.tick(back + UARP_SETTLE)), [], "PEER is connected");
-            assert_eq!(kinds(&feed(&mut e, LOCAL_ALONE)), [0x00, 0x01, 0x03]);
+            let settled = back + UARP_SETTLE;
+            assert_eq!(kinds(&e.tick(settled)), [], "PEER is connected");
+            assert_eq!(e.state().firmware.exact, "7.1.21".parse().ok());
+            assert_eq!(e.update_status(), Some(UpdateStatus::Staged));
+            assert_eq!(
+                kinds(&feed_at(&mut e, LOCAL_ALONE, settled)),
+                [0x00, 0x01, 0x03]
+            );
+            assert_eq!(kinds(&e.tick(settled)), [], "asked once");
             let fx = running_version(&mut e, [9, 0, 348]);
             let done = UpdateStatus::Done("9.0.348".parse().unwrap());
             assert_eq!(told(&fx), [], "no other host to tell");
@@ -3455,6 +3869,10 @@ mod tests {
             let mut e = ready();
             running(&mut e);
             e.disconnected(later());
+            assert!(matches!(
+                e.prepare_update(release(), Goal::Install),
+                Err(Refusal::Running)
+            ));
             assert_eq!(
                 e.update_status(),
                 Some(UpdateStatus::Interrupted { percent: 0 })
@@ -3513,33 +3931,34 @@ mod tests {
             );
             // Cancelled while downloading: the package comes to nothing.
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
             e.cancel_update();
-            assert_eq!(e.package(Some(package()), later()), []);
+            assert_eq!(e.package(request.download_id, Some(package()), later()), []);
         }
 
         #[test]
         fn a_package_is_checked_again() {
             let mut e = ready();
-            e.prepare_update(release_of("9.0.349"), Goal::Install)
+            let request = e
+                .prepare_update(release_of("9.0.349"), Goal::Install)
                 .unwrap();
-            e.package(Some(package()), later());
+            e.package(request.download_id, Some(package()), later());
             assert_eq!(
                 e.update_status(),
                 Some(UpdateStatus::Failed(Failure::Download)),
                 "not the release's"
             );
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
             e.state.firmware.exact = "9.0.348".parse().ok();
-            e.package(Some(package()), later());
+            e.package(request.download_id, Some(package()), later());
             assert_eq!(
                 e.update_status(),
                 Some(UpdateStatus::Failed(Failure::Refused(Refusal::NotNewer)))
             );
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
-            let fx = e.package(None, later());
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
+            let fx = e.package(request.download_id, None, later());
             assert_eq!(
                 told(&fx),
                 [News::Update(UpdateStatus::Failed(Failure::Download))]
@@ -3550,6 +3969,32 @@ mod tests {
         fn from_peer(news: News) -> Vec<u8> {
             let frame = crate::protocol::news(mac(LOCAL), &news);
             routing_frame(&frame[14..])
+        }
+
+        #[test]
+        fn a_staged_peer_blocks_a_new_update_until_it_finishes() {
+            let mut e = ready();
+            feed(&mut e, &from_peer(News::Update(UpdateStatus::Staged)));
+            assert_eq!(
+                e.prepare_update(release(), Goal::Install),
+                Err(Refusal::PeerRunning)
+            );
+            assert_eq!(e.update_status(), None);
+            let done = UpdateStatus::Done("9.0.348".parse().unwrap());
+            feed(&mut e, &from_peer(News::Update(done)));
+            assert!(e.prepare_update(release(), Goal::ProbeCase).is_ok());
+        }
+
+        #[test]
+        fn a_peer_staging_during_download_blocks_the_offer() {
+            let mut e = ready();
+            let request = e.prepare_update(release(), Goal::Install).unwrap();
+            feed(&mut e, &from_peer(News::Update(UpdateStatus::Staged)));
+            let fx = e.package(request.download_id, Some(package()), later());
+            let refused = UpdateStatus::Failed(Failure::Refused(Refusal::PeerRunning));
+            assert_eq!(kinds(&fx), []);
+            assert_eq!(told(&fx), [News::Update(refused)]);
+            assert_eq!(e.update_status(), Some(refused));
         }
 
         #[test]
