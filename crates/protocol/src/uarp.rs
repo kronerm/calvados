@@ -17,9 +17,10 @@ pub const OPCODE: u16 = 0x4F;
 /// The longest message one frame carries [rkof 0x6d6d0].
 pub(crate) const MAX_MESSAGE: usize = 1007;
 
-/// The protocol version proposed: 9A348's buds and case both cap it at 6
-/// (7B21 answered 4), and the case takes an offer only at 6 (docs/case.md);
-/// below 5 the bud would also want each relayed message acked.
+/// Propose 6. The Pro 2 case on 9A348
+/// takes offers only at 6 (docs/case.md). On Pro 3 the A3064 primary
+/// negotiated 6 and the A3122 case on 8B34 answered 5 (docs/uarp.md).
+/// Below 5 the bud would also want each relayed message acknowledged.
 const PROTOCOL_VERSION: u16 = 6;
 
 /// The case's downstream id, behind the primary bud (the other bud is 2).
@@ -72,7 +73,7 @@ pub(crate) const UNKNOWN_ASSET: u16 = 0x11;
 #[derive(Debug, Clone, Copy)]
 pub enum Message<'a> {
     Sync,
-    /// The protocol version we propose; see [`PROTOCOL_VERSION`].
+    /// Propose a UARP version. Each endpoint negotiates its own version.
     VersionDiscovery,
     /// Asset Available: a SuperBinary (tag 0, flags 1).
     Offer {

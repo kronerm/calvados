@@ -43,10 +43,9 @@ const DROPS: u8 = 3;
 pub enum Goal {
     /// Stage the image, for the case to install.
     Install,
-    /// Only hold the pods across a lid close, so the case tunnels through
-    /// the primary and can be asked its version (docs/case.md): never
-    /// staged (at most [`PROBE_CAP`] % served), withdrawn by
-    /// [`PROBE_LIMIT`] or once the case answered.
+    /// Keep the primary connected while the case reports its version
+    /// (docs/case.md). Serve at most 10% of FTAB and withdraw the offer
+    /// on the case reply or after three minutes, whichever comes first.
     ProbeCase,
 }
 
@@ -60,7 +59,7 @@ pub enum UpdateStatus {
     /// The pods acknowledged the offer, asked for nothing yet: they decide
     /// at once when charging in an open case, else defer.
     Deferred,
-    /// `percent` of `FTAB` is with the pods.
+    /// Estimated from the furthest FTAB offset served on this connection.
     Transferring {
         percent: u8,
     },
@@ -77,7 +76,7 @@ pub enum UpdateStatus {
 }
 
 impl UpdateStatus {
-    /// Not ended yet: [`Self::Staged`] is up to the case.
+    /// The host can still cancel this operation.
     pub fn is_active(self) -> bool {
         matches!(
             self,
@@ -87,6 +86,11 @@ impl UpdateStatus {
                 | Self::Transferring { .. }
                 | Self::Interrupted { .. }
         )
+    }
+
+    /// A new operation must wait for this host or the case to finish.
+    pub fn is_pending(self) -> bool {
+        !matches!(self, Self::Done(_) | Self::Failed(_))
     }
 
     /// As D-Bus and `calvados watch` name it.
@@ -131,14 +135,14 @@ pub enum Failure {
     Refused(Refusal),
     /// The pods' processing notification, with its reason.
     Rejected(Rejection, u8),
-    /// Nothing asked for within [`WATCHDOG`] of the offer.
+    /// The transfer watchdog expired before the first data request.
     NotStarted,
-    /// No request for [`WATCHDOG`] mid-transfer.
+    /// The transfer watchdog expired between data requests.
     Stalled,
     /// The transport kept dropping, or stayed down.
     Lost,
     Cancelled,
-    /// Nothing at all came back within [`OFFER_ANSWER`] of the offer.
+    /// The offer timed out without a reply.
     NoAnswer,
     /// A case probe ran out of time without the case coming through.
     NoCase,
@@ -294,8 +298,10 @@ pub struct Updater {
     deadline: Instant,
     /// Transport drops since the last request served.
     drops: u8,
-    /// How much of `FTAB` the pods have, by their last request.
+    /// Furthest FTAB byte served on the current transport.
     position: u32,
+    /// Keep the previous estimate through reconnection until the first FTAB read.
+    resuming: bool,
     /// When the pods must have answered the offer by.
     answer_by: Option<Instant>,
 }
@@ -315,6 +321,7 @@ impl Updater {
             deadline: limit.map_or(now + WATCHDOG, |limit| limit.min(now + WATCHDOG)),
             drops: 0,
             position: 0,
+            resuming: false,
             answer_by: None,
         }
     }
@@ -400,6 +407,7 @@ impl Updater {
         self.change(|updater| {
             updater.drops += 1;
             updater.transport = Transport::Lost;
+            updater.resuming = true;
             match updater.drops > DROPS {
                 true => updater.phase = Phase::Failed(Failure::Lost),
                 false => updater.deadline = now + INTERRUPTED_WAIT,
@@ -459,14 +467,16 @@ impl Updater {
 
     /// What's asked, from the package, as much as fits a message (the
     /// pods ask on from where it ends); an unknown asset or an offset past
-    /// the end gets [`UNKNOWN_ASSET`] (the pods then abandon). A probe
-    /// leaves requests past its cap unanswered.
+    /// the end gets [`UNKNOWN_ASSET`] (the pods then abandon). Case holds
+    /// leave requests at or past their cap unanswered.
     fn serve(&mut self, asset: u16, offset: u32, length: u16, now: Instant) -> Option<Vec<u8>> {
         let ftab = self.package.ftab();
         let cap = ftab.start + (ftab.end - ftab.start) / 100 * PROBE_CAP;
-        if let (Goal::ProbeCase, ASSET, true) = (self.goal, asset, offset >= cap) {
+        // Only a real install may read the entire firmware table.
+        let capped = self.goal != Goal::Install && asset == ASSET;
+        if capped && offset >= cap {
             if !self.holding {
-                tracing::info!(offset, "case probe: holding, nothing more served");
+                tracing::info!(offset, "case relay: holding, nothing more served");
                 self.holding = true;
                 self.watch(now);
             }
@@ -474,7 +484,15 @@ impl Updater {
         }
         let id = self.take_id();
         let data = match asset {
-            ASSET => self.package.read(offset, length.min(MAX_DATA)),
+            ASSET => {
+                let length = length.min(MAX_DATA);
+                let length = if capped {
+                    length.min(u16::try_from(cap - offset).unwrap_or(u16::MAX))
+                } else {
+                    length
+                };
+                self.package.read(offset, length)
+            }
             _ => None,
         };
         let Some(data) = data else {
@@ -495,9 +513,19 @@ impl Updater {
                 .encode(id),
             );
         };
-        if ftab.contains(&offset) {
-            let served = u32::try_from(data.len()).unwrap_or(0);
-            self.position = offset + served - ftab.start;
+        if ftab.contains(&offset) && !data.is_empty() {
+            // A retry can read behind the high-water mark. Only a reconnect
+            // can start a new transfer at an earlier offset.
+            let end = offset.saturating_add(data.len() as u32).min(ftab.end) - ftab.start;
+            self.position = if self.resuming {
+                end
+            } else {
+                self.position.max(end)
+            };
+            self.resuming = false;
+        }
+        if capped && offset.saturating_add(data.len() as u32) >= cap {
+            self.holding = true;
         }
         if let Phase::Offered | Phase::Deferred = self.phase {
             tracing::info!(offset, length, "firmware update: the pods started pulling");
@@ -751,6 +779,30 @@ mod tests {
     }
 
     #[test]
+    fn a_retry_preserves_progress_until_the_transport_restarts() {
+        let start = package().ftab().start;
+        let mut updater = started();
+        let first = request(start, 4);
+        let bytes = served(&updater.received(&first, now()));
+        updater.received(&request(start + 4, 4), now());
+        let progress = updater.status();
+        let retry = updater.received(&first, now());
+        assert_eq!(served(&retry), bytes);
+        assert!(statuses(&retry).is_empty());
+        assert_eq!(updater.status(), progress);
+
+        // A new connection can restart at an earlier offset. Keep showing
+        // the previous estimate until the new primary asks for FTAB data.
+        updater.down(now());
+        updater.up(now());
+        updater.received(&request(0, 4), now());
+        updater.received(&request(start, 0), now());
+        assert_eq!(updater.status(), progress);
+        updater.received(&first, now());
+        assert_eq!(updater.status(), UpdateStatus::Transferring { percent: 13 });
+    }
+
+    #[test]
     fn progress_counts_ftab_only() {
         let ftab = package().ftab();
         let mut updater = started();
@@ -817,7 +869,9 @@ mod tests {
         assert_eq!(kinds(&updater.received(&request(0, 0x2c), now())), [0x07]);
         let cap = ftab.start + (ftab.end - ftab.start) / 100 * PROBE_CAP;
         let below = request(cap - 4, 4);
-        assert_eq!(kinds(&updater.received(&below, now())), [0x07]);
+        assert_eq!(served(&updater.received(&below, now())).len(), 4);
+        let crossing = request(cap - 3, 100);
+        assert_eq!(served(&updater.received(&crossing, now())).len(), 3);
         // Past that, nothing; the probe holds until its end, not the watchdog.
         let later = now() + WATCHDOG / 2;
         assert_eq!(kinds(&updater.received(&request(cap, 4), later)), []);
@@ -901,6 +955,55 @@ mod tests {
     }
 
     #[test]
+    fn only_unfinished_transfers_are_offered_again() {
+        let bytes = package_bytes();
+        let ftab = package().ftab();
+        let steps = [
+            offer_ack(),
+            request(0, 44),
+            request(ftab.start, 4),
+            request(ftab.start + 4, 4),
+            request(ftab.end - 4, 4),
+        ];
+        // Drop the link after the offer, then after each successive reply.
+        for prefix in 0..=steps.len() {
+            let mut updater = Updater::new(package(), Goal::Install, now());
+            let offer = updater.up(now());
+            for message in &steps[..prefix] {
+                updater.received(message, now());
+            }
+            assert!(kinds(&updater.down(now())).is_empty());
+            let again = updater.up(now());
+            assert_eq!(kinds(&again), [0, 1, 5]);
+            assert_eq!(again[..3], offer[..3]);
+            let offset = ftab.start + 2;
+            let data = served(&updater.received(&request(offset, 4), now()));
+            assert_eq!(data, bytes[offset as usize..offset as usize + 4]);
+            assert!(updater.running(updater.version()).is_empty());
+            assert!(matches!(
+                updater.status(),
+                UpdateStatus::Transferring { .. }
+            ));
+        }
+
+        for flags in [1, 3] {
+            let mut updater = started();
+            updater.received(&processing(flags), now());
+            updater.down(now());
+            assert!(updater.up(now()).is_empty());
+            let version = updater.version();
+            if flags == 1 {
+                assert_eq!(updater.status(), UpdateStatus::Staged);
+                updater.running(version);
+                assert_eq!(updater.status(), UpdateStatus::Done(version));
+            } else {
+                assert!(updater.running(version).is_empty());
+                assert!(matches!(updater.status(), UpdateStatus::Failed(_)));
+            }
+        }
+    }
+
+    #[test]
     fn cancelling_rescinds_once() {
         let mut updater = started();
         let outputs = updater.cancel();
@@ -966,6 +1069,7 @@ mod tests {
             version,
             build: "9A348".into(),
             package: None,
+            archive_sha256: None,
             id: None,
         };
         let ready = state(EarStatus::InCase, ChargingStatus::Charging, OLD);

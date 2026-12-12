@@ -11,7 +11,9 @@ use std::time::{Duration, Instant};
 use anyhow::Context as _;
 use protocol::firmware::{BuildId, Release};
 use protocol::superbinary::Package;
+use sha2::{Digest as _, Sha256};
 
+mod archive;
 mod catalog;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
@@ -19,11 +21,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// For the package: 11 MB zipped for 9A348.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
-/// The SuperBinary inside the asset's zip.
-const PACKAGE_NAME: &str = "AssetData/Firmware.acsw/firmware.uarp";
-/// Its build's `SourceVersion` and `BuildVersion`, as the pods report them.
-const VERSION_NAME: &str = "AssetData/Firmware.acsw/version.plist";
-
 /// The checks so far, by product (its models, as asked); owned by the
 /// platform's loop.
 #[derive(Default)]
@@ -119,8 +116,9 @@ impl Client {
         }))
     }
 
-    /// The package's build from its `version.plist`, read with range
-    /// requests: the zip's directory and that file, a few KB of 11 MB.
+    /// Read the ZIP directory and the plists needed to identify the build.
+    /// The range cache lasts only for this lookup. Installation still checks
+    /// the complete archive against the catalog digest when available.
     fn build_id(&self, url: &str) -> anyhow::Result<BuildId> {
         let length = self
             .0
@@ -130,22 +128,17 @@ impl Client {
             .get("content-length")
             .and_then(|length| length.to_str().ok()?.parse().ok())
             .context("no length")?;
-        let zip = io::BufReader::with_capacity(
-            64 * 1024,
-            Ranges {
-                agent: &self.0,
-                url,
-                length,
-                at: 0,
-            },
-        );
+        let zip = Ranges::new(length, |start, end| {
+            let response = self
+                .0
+                .get(url)
+                .header("Range", &format!("bytes={start}-{}", end - 1))
+                .call()?;
+            partial(response, start, end, length)
+        });
         let mut archive = zip::ZipArchive::new(zip)?;
-        let mut xml = Vec::new();
-        archive
-            .by_name(VERSION_NAME)?
-            .take(64 * 1024)
-            .read_to_end(&mut xml)?;
-        let plist = plist::Value::from_reader_xml(xml.as_slice())?;
+        let bundle = archive::bundle_path(&mut archive)?;
+        let plist = archive::plist(&mut archive, &format!("{bundle}/version.plist"))?;
         let text = |key| plist.as_dictionary()?.get(key)?.as_string();
         let (source, build) = text("SourceVersion")
             .zip(text("BuildVersion"))
@@ -153,8 +146,8 @@ impl Client {
         Ok(BuildId::new(source, build))
     }
 
-    /// `release`'s package from [`Self::package`], logged; `None` when it
-    /// couldn't be had.
+    /// Fetch or read the release's package from the cache. Returns `None` if
+    /// the download, archive verification or SuperBinary validation fails.
     pub fn fetch(&self, release: &Release, cache: Option<&Path>) -> Option<Package> {
         cache
             .context("no cache directory")
@@ -164,14 +157,15 @@ impl Client {
             .ok()
     }
 
-    /// `release`'s package: `<cache>/<build>.uarp` if it still checks out,
-    /// else downloaded, checked and cached there.
+    /// Reuse only a ZIP whose full hash matches this catalog entry.
     fn package(&self, release: &Release, cache: &Path) -> anyhow::Result<Package> {
-        let path = cache.join(format!("{}.uarp", release.build));
-        let from_cache = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| checked(bytes, release).ok());
-        if let Some(package) = from_cache {
+        let path = release
+            .archive_sha256
+            .map(|digest| cache.join(format!("{}.zip", hex::encode(digest))));
+        if let Some(path) = &path
+            && let Ok(zip) = std::fs::read(path)
+            && let Ok(package) = checked_zip(&zip, release)
+        {
             tracing::info!(path = %path.display(), "firmware package from the cache");
             return Ok(package);
         }
@@ -191,54 +185,90 @@ impl Client {
             .with_config()
             .limit(DOWNLOAD_LIMIT)
             .read_to_vec()?;
-        let package = checked(unzip(&zip)?, release)?;
-        if let Err(e) = store(&path, package.bytes()) {
+        let package = checked_zip(&zip, release)?;
+        if let Some(path) = path
+            && let Err(e) = store(&path, &zip)
+        {
             tracing::warn!(path = %path.display(), "caching the firmware package: {e}");
         }
         Ok(package)
     }
 }
 
-/// A remote file read with HTTP range requests.
-struct Ranges<'a> {
-    agent: &'a ureq::Agent,
-    url: &'a str,
+/// Verify the server returned the requested half-open range before caching it.
+fn partial(
+    mut response: ureq::http::Response<ureq::Body>,
+    start: u64,
+    end: u64,
     length: u64,
-    at: u64,
+) -> anyhow::Result<Vec<u8>> {
+    anyhow::ensure!(response.status() == 206, "expected a partial response");
+    let expected = format!("bytes {start}-{}/{length}", end - 1);
+    let range = response
+        .headers()
+        .get("Content-Range")
+        .context("missing Content-Range")?;
+    anyhow::ensure!(
+        range.as_bytes().eq_ignore_ascii_case(expected.as_bytes()),
+        "unexpected Content-Range"
+    );
+    // Reserve one byte for the EOF check. ureq errors on the read after its limit.
+    Ok(response
+        .body_mut()
+        .with_config()
+        .limit(end - start + 1)
+        .read_to_vec()?)
 }
 
-impl Read for Ranges<'_> {
+/// The ZIP reader seeks repeatedly within the central directory. Keep a
+/// window across seeks, aligned to EOF for the directory and nearby plists.
+struct Ranges<F> {
+    fetch: F,
+    length: u64,
+    at: u64,
+    start: u64,
+    bytes: Vec<u8>,
+}
+
+impl<F> Ranges<F> {
+    fn new(length: u64, fetch: F) -> Self {
+        Self {
+            fetch,
+            length,
+            at: 0,
+            start: 0,
+            bytes: Vec::new(),
+        }
+    }
+}
+
+impl<F: FnMut(u64, u64) -> anyhow::Result<Vec<u8>>> Read for Ranges<F> {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         if self.at >= self.length || buf.is_empty() {
             return Ok(0);
         }
-        let end = (self.at + buf.len() as u64).min(self.length) - 1;
-        let bytes = self
-            .agent
-            .get(self.url)
-            .header("Range", &format!("bytes={}-{end}", self.at))
-            .call()
-            .and_then(|mut response| {
-                partial(response.status().as_u16())?;
-                response.body_mut().read_to_vec()
-            })
-            .map_err(io::Error::other)?;
-        let read = bytes.len().min(buf.len());
-        buf[..read].copy_from_slice(&bytes[..read]);
+        if !(self.start..self.start + self.bytes.len() as u64).contains(&self.at) {
+            const WINDOW: u64 = 4096;
+            let start = self.at.min(self.length.saturating_sub(WINDOW));
+            let end = self.length.min(start + WINDOW);
+            let bytes = (self.fetch)(start, end).map_err(io::Error::other)?;
+            if bytes.len() as u64 != end - start {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "incorrect range length",
+                ));
+            }
+            self.start = start;
+            self.bytes = bytes;
+        }
+        let offset = (self.at - self.start) as usize;
+        let read = (&self.bytes[offset..]).read(buf)?;
         self.at += read as u64;
         Ok(read)
     }
 }
 
-/// Only a partial answer: a whole file would be read into one buffer.
-fn partial(status: u16) -> Result<(), ureq::Error> {
-    match status {
-        206 => Ok(()),
-        _ => Err(ureq::Error::StatusCode(status)),
-    }
-}
-
-impl Seek for Ranges<'_> {
+impl<F> Seek for Ranges<F> {
     fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
         let at = match to {
             SeekFrom::Start(at) => Some(at),
@@ -262,25 +292,112 @@ fn checked(bytes: Vec<u8>, release: &Release) -> anyhow::Result<Package> {
     Ok(package)
 }
 
-fn unzip(zip: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
-    let mut file = archive.by_name(PACKAGE_NAME)?;
-    let mut bytes = Vec::with_capacity(usize::try_from(file.size()).unwrap_or(0));
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+fn checked_zip(zip: &[u8], release: &Release) -> anyhow::Result<Package> {
+    if let Some(expected) = release.archive_sha256 {
+        let actual: [u8; 32] = Sha256::digest(zip).into();
+        anyhow::ensure!(actual == expected, "ZIP differs from the catalog");
+    }
+    checked(unzip(zip)?, release)
 }
 
-/// Written aside, then renamed: never a half package under the name.
+fn unzip(zip: &[u8]) -> anyhow::Result<Vec<u8>> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
+    archive::image(&mut archive)
+}
+
+/// Concurrent downloads each get a private temporary file. Readers see a
+/// complete archive even if one of the writers exits early.
 fn store(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    let partial = path.with_extension("part");
-    path.parent().map_or(Ok(()), std::fs::create_dir_all)?;
-    std::fs::write(&partial, bytes)?;
-    std::fs::rename(&partial, path)
+    use std::io::Write;
+    let directory = path.parent().expect("cache file has a parent");
+    std::fs::create_dir_all(directory)?;
+    let mut partial = tempfile::NamedTempFile::new_in(directory)?;
+    partial.write_all(bytes)?;
+    partial.persist(path)?;
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_matching_partial_response_can_fill_the_window() {
+        let reply = |status: u16, range: &str| {
+            ureq::http::Response::builder()
+                .status(status)
+                .header("Content-Range", range)
+                .body(ureq::Body::builder().data(b"abcd".to_vec()))
+                .unwrap()
+        };
+        let read = |response| partial(response, 4, 8, 8);
+        assert_eq!(read(reply(206, "bytes 4-7/8")).unwrap(), b"abcd");
+        assert!(read(reply(200, "bytes 4-7/8")).is_err());
+        assert!(read(reply(206, "bytes 0-3/8")).is_err());
+        assert!(read(reply(206, "bytes 4-7/9")).is_err());
+    }
+
+    #[test]
+    fn zip_seeks_reuse_the_tail_and_can_read_earlier_members() {
+        let data = (0..10000).map(|i| (i % 251) as u8).collect::<Vec<_>>();
+        let mut requests = Vec::new();
+        let mut reader = Ranges::new(data.len() as u64, |start, end| {
+            requests.push((start, end));
+            Ok(data[start as usize..end as usize].to_vec())
+        });
+        let mut buf = [0; 32];
+        for at in [9950, 9000, 8032, 0, 4090] {
+            reader.seek(SeekFrom::Start(at)).unwrap();
+            reader.read_exact(&mut buf).unwrap();
+            assert_eq!(buf, data[at as usize..at as usize + buf.len()]);
+        }
+        reader.seek(SeekFrom::End(0)).unwrap();
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+        assert_eq!(requests, [(5904, 10000), (0, 4096), (4096, 8192)]);
+    }
+
+    #[test]
+    fn a_short_range_is_not_cached() {
+        let mut first = true;
+        let mut reader = Ranges::new(4, |start, end| {
+            assert_eq!((start, end), (0, 4));
+            Ok(if std::mem::take(&mut first) {
+                vec![1]
+            } else {
+                vec![2; 4]
+            })
+        });
+        let mut buf = [0; 4];
+        assert_eq!(
+            reader.read(&mut buf).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        reader.read_exact(&mut buf).unwrap();
+        assert_eq!(buf, [2; 4]);
+    }
+
+    #[test]
+    fn checks_the_catalog_digest_before_opening_the_zip() {
+        let bytes = b"invalid ZIP";
+        let mut release = Release {
+            build: "9B47".into(),
+            version: "9.1.47".parse().unwrap(),
+            package: None,
+            id: None,
+            archive_sha256: Some([0; 32]),
+        };
+        assert_eq!(
+            checked_zip(bytes, &release).unwrap_err().to_string(),
+            "ZIP differs from the catalog"
+        );
+        release.archive_sha256 = Some(Sha256::digest(bytes).into());
+        // A matching digest reaches the ZIP reader, which rejects this fixture.
+        assert!(
+            checked_zip(bytes, &release)
+                .unwrap_err()
+                .is::<zip::result::ZipError>()
+        );
+    }
 
     /// Against Apple's servers: `cargo test -p firmware-fetch -- --ignored`.
     #[test]
