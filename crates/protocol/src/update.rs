@@ -2,9 +2,10 @@
 //! checked [`Package`] and serves what the primary bud asks for until it
 //! reports the image staged; [`check`] says whether to start at all.
 //!
-//! Never an apply: with both buds in the case, the case copies the staged
-//! image to the other bud and applies both once the lid is closed (~30
-//! minutes; docs/sibling-and-case.md). [`crate::uarp`] has no message for it.
+//! The earbud updater stops at staging. With both buds docked and the lid
+//! closed, the case copies the image to the other bud and installs both
+//! (docs/sibling-and-case.md). Only the separate A3122 case transfer uses
+//! [`crate::uarp::case_apply`].
 
 use std::fmt;
 use std::time::{Duration, Instant};
@@ -54,7 +55,7 @@ pub enum Goal {
     /// [`PROBE_LIMIT`] or once the case answered.
     ProbeCase,
     /// Keep the primary linked while a separately managed case transfer runs.
-    /// This offer stops at [`PROBE_CAP`] % and cannot stage the earbuds.
+    /// The same 10% FTAB cap prevents staging the earbud offer.
     HoldCaseRelay,
 }
 
@@ -513,7 +514,8 @@ impl Updater {
     fn serve(&mut self, asset: u16, offset: u32, length: u16, now: Instant) -> Option<Vec<u8>> {
         let ftab = self.package.ftab();
         let cap = ftab.start + (ftab.end - ftab.start) / 100 * PROBE_CAP;
-        let capped = matches!(self.goal, Goal::ProbeCase | Goal::HoldCaseRelay) && asset == ASSET;
+        // Only a real install may read the entire firmware table.
+        let capped = self.goal != Goal::Install && asset == ASSET;
         if capped && offset >= cap {
             if !self.holding {
                 tracing::info!(offset, "case relay: holding, nothing more served");

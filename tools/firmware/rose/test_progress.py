@@ -1,6 +1,6 @@
 import unittest
 
-from progress import events, progress
+from progress import MAX_PENDING, events, progress
 
 
 class RangeCorrelation(unittest.TestCase):
@@ -40,6 +40,31 @@ class RangeCorrelation(unittest.TestCase):
         result, = progress([self.report("offer", "rx", dynamic=True, tag="MTIC", asset_bytes=20)],
                            self.archive, 1)
         self.assertEqual(result["event"], "accessory-dynamic-offer")
+
+    def test_outstanding_requests_can_complete_out_of_order_once_per_pull(self):
+        start = [self.offer("offer", "tx"), self.offer("offer-echo", "rx")]
+        pull = self.report("range-request", "rx", offset=400, requested=20)
+        reply = self.report("range-response", "tx", offset=400, requested=20, actual=20, status=0)
+        data = start + [pull, pull, dict(pull, offset=420), dict(reply, offset=420), reply, reply, reply]
+        replies = [r["relative_offset"] for r in progress(data, self.archive, 1)
+                   if r["event"] == "range-response"]
+        self.assertEqual(replies, [20, 0, 0])
+
+    def test_wildcard_withdrawal_clears_outstanding_requests(self):
+        start = [self.offer("offer", "tx"), self.offer("offer-echo", "rx")]
+        pull = self.report("range-request", "rx", offset=400, requested=20)
+        reply = self.report("range-response", "tx", offset=400, requested=20, actual=20, status=0)
+        data = start + [pull, self.report("rescind", "tx", asset=0xffff), reply] + start + [reply]
+        self.assertEqual([r["event"] for r in progress(data, self.archive, 1)],
+                         ["stock-descriptor", "range-request", "host-withdrew", "stock-descriptor"])
+
+    def test_incomplete_trace_cannot_grow_the_pending_window_forever(self):
+        start = [self.offer("offer", "tx"), self.offer("offer-echo", "rx")]
+        pull = self.report("range-request", "rx", offset=400, requested=20)
+        data = start + [pull] * MAX_PENDING
+        self.assertEqual(len(list(progress(data, self.archive, 1))), MAX_PENDING + 1)
+        with self.assertRaisesRegex(ValueError, "unanswered"):
+            list(progress([*data, pull], self.archive, 1))
 
     def test_scrubbed_daemon_and_jsonl_input(self):
         lines = ["other log line", "DEBUG calvados::rose: session started",

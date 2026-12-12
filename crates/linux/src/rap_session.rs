@@ -313,6 +313,8 @@ pub(super) enum Outcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Completion {
     Transfer(Phase),
+    TicketRejected(u16),
+    WrongCaseModel,
     Apply(ApplyResponse),
     ApplyUnconfirmed,
     NoUpgrade(ExactVersion),
@@ -870,7 +872,6 @@ impl RapBridge {
                 let had_case = self.case.is_some();
                 let mut frames = Vec::new();
                 let mut terminal = None;
-                let mut apply_queued = false;
                 let mut abort_requested = false;
                 if relayed_case
                     && let Some(case) = self.case.as_mut()
@@ -884,6 +885,14 @@ impl RapBridge {
                             target: "calvados::rap", ?range,
                             "ROSE range deferred until a Rap ticket is staged"
                         ),
+                    }
+                    if let Some(Phase::Rejected(flags)) = case.rap_reply_phase() {
+                        // The case rejected the ticket. Keep its processing ACK
+                        // ahead of the parent rescind and drop earlier queued data.
+                        self.invalidate_case_frames();
+                        self.terminal = Some(Completion::TicketRejected(flags));
+                        frames.extend(self.abort(&mut next_outer_id));
+                        return frames;
                     }
                     if previous != (case.phase(), case.rap_reply_phase())
                         && let Some(flow) = self.transfer.as_mut()
@@ -943,10 +952,6 @@ impl RapBridge {
                                 {
                                     Some(request) => {
                                         frames.push(uarp::frame(&request));
-                                        if let Some(flow) = self.transfer.as_mut() {
-                                            flow.deadline = Instant::now() + APPLY_TIMEOUT;
-                                        }
-                                        apply_queued = true;
                                         tracing::info!(target: "calvados::rap", "A3122 Apply Staged Assets queued after parent ProcessingAck");
                                         None
                                     }
@@ -970,7 +975,7 @@ impl RapBridge {
                     self.end();
                     return frames;
                 }
-                if apply_queued || (relayed_case && self.apply.awaiting_response()) {
+                if relayed_case && self.apply.started() {
                     // The signer observer is finished at parent Staged; only
                     // the one Apply response or a route reset matters now.
                     return frames;
@@ -1016,6 +1021,11 @@ impl RapBridge {
 
     pub fn sent(&mut self, frame: &[u8]) {
         if let Some(bytes) = sent_uarp(frame) {
+            if self.apply.mark_sent(bytes)
+                && let Some(flow) = self.transfer.as_mut()
+            {
+                flow.deadline = Instant::now() + APPLY_TIMEOUT;
+            }
             self.observe(Direction::Tx, bytes);
         }
     }
@@ -1193,6 +1203,14 @@ impl RapBridge {
                 self.model = model;
             }
             if matches!(self.model, CaseModel::Rejected) {
+                if self.config.update_case && self.case.is_none() {
+                    // There is no case asset to withdraw yet, but the primary
+                    // must not stay held until the 30-minute relay limit.
+                    self.config.cancel_update();
+                    self.terminal = Some(Completion::WrongCaseModel);
+                    self.end();
+                    return;
+                }
                 tracing::warn!(target: "calvados::rap", "case model response does not match the selected A3122 relay");
                 if self.case.is_some() || self.transfer.is_some() {
                     self.invalidate_case_frames();

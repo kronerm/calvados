@@ -6,8 +6,9 @@ session. The replay uses the same decoder and runs before D-Bus initialization.
 
 ## Reproduce the offline verification
 
-From the repository root, using cached Cargo dependencies, Python 3, a C
-compiler, pkg-config, libtatsu and libplist, run
+Run from the repository root with cached Cargo dependencies, Python 3.11+
+(for the test fixtures), a C compiler, pkg-config, libtatsu and libplist
+development files, the openssl CLI and /usr/bin/curl with HTTPS support.
 
 ```sh
 tools/firmware/rose/run-offline.sh /path/to/A3122-9B47.zip /path/to/A3064-9B47.zip
@@ -19,9 +20,17 @@ native libtatsu Rose builder for each model, runs the Rust workspace tests,
 and replays the case archive in memory through the range server. The Rust
 fixture checks a synthetic `IM4M` offer before ROSE and after all 896,868
 original ROSE bytes, including the second 206-byte request observed on the
-case, and checks the client's replies. It also
-replays a historical case descriptor and a **synthetic** transcript
-at the offset of the last observed case pull. An additional synthetic test
+case, and checks the client's replies. It also replays a historical case
+descriptor and a synthetic withdrawal at the first ROSE request, as in
+the early diagnostic. Later live runs served the full payload. The suite
+includes the extractor tests for repeated telemetry maps.
+
+The offline `progress.py` reader matches each reply to a pending offset
+and requested length. It tracks up to 256 outstanding reads, including
+retries, and discards them on a stock or wildcard withdrawal. This limit
+bounds memory when a trace is incomplete. It is local to the reader.
+
+An additional synthetic test
 reassembles a device-originated request for the case and both earbud routes,
 checks all three stock digests, and rejects incomplete traces. The runner accepts local ZIPs
 and has no download step. The native builder writes its request to a local
@@ -229,7 +238,8 @@ The transport sends the request to the fixed HTTPS endpoint at gs.apple.com.
 It checks the host using the Apple Root CA distributed by [Apple PKI](https://www.apple.com/certificateauthority/).
 The PEM in this directory is the published Apple Inc. Root converted from DER.
 Its DER SHA-256 is `b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024`.
-This trust configuration applies only to this request. The native builder,
+The startup check compares that digest before opening Bluetooth and rejects
+a bundle with extra certificates. This trust configuration applies only to this request. The native builder,
 curl and the Rust response parser exchange device-specific data in memory on
 Linux. The returned envelope has passed transport authentication and the Rust
 format checks. Accessory-side ticket validation and installation require a
@@ -242,8 +252,8 @@ private worker. It remains a passive diagnostic. The separate
 original A3064 9B47 earbud package with a bumped advertised version to hold
 the Bluetooth link across a lid close. It serves at most 10% of the original
 FTAB and never stages the earbud offer; the hold expires after about 30
-minutes. Start with both earbuds in the open, USB-C-powered case. Wait for
-the hold to be ready and close only on the operator's signal. Once the case
+minutes. Start with both earbuds in the open, USB-C-powered case. Close
+the lid when the daemon logs `case may now be closed`. Once the case
 appears as downstream endpoint 1 and discovery finds an eligible running version, this
 mode offers the separately verified stock A3122 package. It serves the
 original ROSE payload. The opt-in case sender can also read a bounded

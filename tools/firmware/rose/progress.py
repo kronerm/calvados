@@ -11,6 +11,9 @@ from pathlib import Path
 
 from package import CATALOG, inspect
 
+# Bound incomplete traces without assuming a device-side window size.
+MAX_PENDING = 256
+
 
 def events(lines):
     for line in lines:
@@ -39,7 +42,8 @@ def intersections(archive, offset, length):
 def progress(source, archive, endpoint):
     descriptor = dict(tag="untagged", flags=1, version=archive["version"],
                       asset_bytes=archive["superbinary_bytes"], payload_count=archive["payload_count"])
-    asset = pending = None
+    asset = None
+    pending = []
     ack = False
     for event in source:
         kind = event["event"]
@@ -48,7 +52,8 @@ def progress(source, archive, endpoint):
                 or (kind in ("endpoint-added", "endpoint-removed") and event["child"] == endpoint)):
             if asset is not None:
                 yield {"event": "session-ended", "previous_asset": asset}
-            asset = pending = None
+            asset = None
+            pending.clear()
             ack = False
             continue
         if route != endpoint:
@@ -58,35 +63,41 @@ def progress(source, archive, endpoint):
         if kind == "offer" and tx:
             if matches or event["asset"] == asset:
                 asset = event["asset"] if matches else None
-                pending = None
+                pending.clear()
                 ack = False
                 if matches:
                     yield {"event": "stock-descriptor", "asset": asset}
         elif kind == "offer" and not tx and event["dynamic"]:
             yield {"event": "accessory-dynamic-offer", "tag": event["tag"], "asset": event["asset"],
                    "bytes": event["asset_bytes"]}
+        elif kind == "rescind" and tx and asset is not None and event["asset"] in (asset, 0xffff):
+            yield {"event": "host-withdrew", "asset": asset}
+            asset = None
+            pending.clear()
+            ack = False
         elif asset is not None and asset == event.get("asset"):
-            if kind == "rescind" and tx:
-                yield {"event": "host-withdrew", "asset": asset}
-                asset = pending = None
-                ack = False
-            elif kind == "offer-echo" and not tx:
+            if kind == "offer-echo" and not tx:
                 ack = matches
-                pending = None
+                pending.clear()
             elif kind == "processing" and not tx:
                 yield {"event": kind, "asset": asset, "outcome": event["outcome"], "reason": event["reason"]}
                 if event["outcome"] in (1, 2, 3, 4):
-                    pending = asset = None
+                    asset = None
+                    pending.clear()
                     ack = False
             elif ack and (kind, tx) in (("range-request", False), ("range-response", True)):
                 key = event["offset"], event["requested"]
                 if not tx:
-                    pending = key
+                    # Several pulls can precede a reply. Identical retries
+                    # each account for one response, in either reply order.
+                    if len(pending) >= MAX_PENDING:
+                        raise ValueError("too many unanswered stock range requests")
+                    pending.append(key)
                     length = key[1]
                 else:
-                    if key != pending:
+                    if key not in pending:
                         continue
-                    pending = None
+                    pending.remove(key)
                     if event["status"] != 0:
                         yield {"event": "range-error", "status": event["status"], "offset": key[0]}
                         continue

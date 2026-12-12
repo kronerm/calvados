@@ -374,7 +374,10 @@ async fn daemon_case_update_over_loopback() {
     let rose_first = order == "rose-first";
     assert!(rose_first || order == "im4m-first");
     let expected_outcome = fs::read_to_string(dir.join("active-outcome")).unwrap();
-    assert!(matches!(expected_outcome.as_str(), "ticket" | "refused"));
+    assert!(matches!(
+        expected_outcome.as_str(),
+        "ticket" | "ticket-rejected" | "refused"
+    ));
 
     let mut harness = VirtualCase::new(RapBridge::for_update_test(
         archive,
@@ -566,6 +569,31 @@ async fn daemon_case_update_over_loopback() {
         received.extend_from_slice(&response[18..]);
     }
     assert_eq!(received, expected_reply);
+    if expected_outcome == "ticket-rejected" {
+        // The signer succeeded, but the case denied the dynamic asset.
+        let rejected = [&reply_asset.to_be_bytes()[..], &0x0202u16.to_be_bytes()].concat();
+        let frames = harness.case_message(9, &rejected);
+        let [ack, rescind] = frames.as_slice() else {
+            panic!("expected ticket ACK then parent rescind")
+        };
+        assert_eq!(word16(&inner(ack)[..2]), 0x0f);
+        assert_eq!(&inner(ack)[6..], rejected);
+        assert_eq!(word16(&inner(rescind)[..2]), 0x0c);
+        assert_eq!(&inner(rescind)[6..], &7u16.to_be_bytes());
+        harness.send_host(ack);
+        harness.send_host(rescind);
+        assert_eq!(
+            harness.bridge.take_terminal(),
+            Some(Completion::TicketRejected(0x0202))
+        );
+        assert!(
+            harness
+                .case_message(6, &[0, 7, 0, 0, 0, 0, 0, 64])
+                .is_empty()
+        );
+        assert!(harness.abort().is_empty());
+        return;
+    }
     let staged = [&reply_asset.to_be_bytes()[..], &1u16.to_be_bytes()].concat();
     let frames = harness.case_message(9, &staged);
     let [ack] = frames.as_slice() else {
@@ -594,6 +622,11 @@ async fn daemon_case_update_over_loopback() {
     assert_eq!(word16(&reply[..2]), 0x0f);
     assert_eq!(&reply[6..], parent_staged);
     harness.send_host(ack);
+    assert!(harness.case_message(0x0b, &[0, 0, 0, 1]).is_empty());
+    assert!(
+        harness.bridge.take_terminal().is_none(),
+        "only the ACK was sent"
+    );
     assert_eq!(word16(&inner(apply)[..2]), 0x0a);
     assert_eq!(word16(&inner(apply)[2..4]), 0);
     assert_eq!(word16(&inner(apply)[4..6]), word16(&reply[4..6]) + 1);
@@ -732,6 +765,20 @@ fn case_offer_requires_an_older_running_version_on_this_relay() {
                 "model {name:?}, version_first={version_first}"
             );
             assert!(harness.poll().1.is_empty());
+            if !eligible {
+                assert_eq!(
+                    harness.bridge.take_terminal(),
+                    Some(Completion::WrongCaseModel),
+                    "the daemon must release the earbud hold"
+                );
+                assert!(
+                    harness
+                        .bridge
+                        .config
+                        .attempted
+                        .load(std::sync::atomic::Ordering::Acquire)
+                );
+            }
         }
     }
     let mut silent = make();
@@ -755,6 +802,10 @@ fn case_offer_requires_an_older_running_version_on_this_relay() {
     assert!(model_reply(&mut clarified, 0, b"A2968").is_empty());
     assert!(running_reply(&mut clarified, [8, 1, 34, 0]).is_empty());
     assert!(!clarified.bridge.active());
+    assert_eq!(
+        clarified.bridge.take_terminal(),
+        Some(Completion::WrongCaseModel)
+    );
 
     let mut current = make();
     assert!(identify_case_by_running_version(&mut current, [9, 1, 47, 0]).is_empty());
@@ -805,7 +856,8 @@ fn losing_the_case_endpoint_while_apply_is_pending_is_not_success() {
         protocol::uarp::case_transfer::CaseTransfer::offer_rap_owned(package, 7, 242, 5, 6)
             .unwrap();
     harness.bridge.case = Some(case);
-    harness.bridge.apply.request(6, 7).unwrap();
+    let apply = harness.bridge.apply.request(6, 7).unwrap();
+    harness.send_host(&uarp::frame(&apply));
     let removed = message(0x19, 8, &CASE.to_be_bytes());
     assert!(harness.receive_case(&uarp::frame(&removed)).is_empty());
     assert_eq!(
@@ -1419,6 +1471,13 @@ fn case_controller_batch_sends_staged_replies_only_on_the_original_route() {
         }
         .encode(202);
         let mut datagram = uarp::frame(&staged);
+        // A 0x0B in this same datagram predates the queued Apply.
+        let stale = Message::Relay {
+            downstream: CASE,
+            message: &message(0x0b, 202, &[0, 0, 0, 1]),
+        }
+        .encode(203);
+        datagram.extend(uarp::frame(&stale));
         if remove {
             datagram.extend(uarp::frame(&message(0x19, 203, &CASE.to_be_bytes())));
         }
@@ -1444,6 +1503,10 @@ fn case_controller_batch_sends_staged_replies_only_on_the_original_route() {
             assert!(sent.is_empty(), "queued ACK and Apply outlived their route");
         } else {
             assert_eq!(sent, [0x0f, 0x0a]);
+            assert!(engine.case_relay_hold_ready());
+            assert!(!harness.bridge.apply.awaiting_response());
+            harness.write_uarp(&mut engine, &effects);
+            assert!(harness.bridge.apply.awaiting_response());
         }
     }
 }

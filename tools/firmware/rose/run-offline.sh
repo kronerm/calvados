@@ -13,6 +13,7 @@ cd "$here/../../.."
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 export CARGO_NET_OFFLINE=true
+python3 -B -m unittest discover -s "$here/.." -p test_extract.py -v
 python3 -B -m unittest discover -s "$here" -v
 python3 -B "$here/package.py" compare "$case_zip" "$buds_zip"
 if python3 -B "$here/package.py" compare "$buds_zip" "$case_zip" >/dev/null 2>&1; then
@@ -50,8 +51,8 @@ if not (reset == {"event": "reset"} and discovery["endpoint"] == 1
     raise SystemExit("unexpected events in the historical A3122 replay")
 print("Historical discovery and MTIC descriptor replay passed.")
 PY
-# A synthetic interleaving reproduces only the last recorded ROSE offset and
-# request size. No matching response was observed on the real device.
+# Reproduce the early diagnostic that withdrew at the first ROSE pull.
+# Later live transfers answered this request and served the complete payload.
 python3 -B - "$scratch/pull.trace" <<'PY'
 import struct
 import sys

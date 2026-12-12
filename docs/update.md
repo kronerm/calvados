@@ -151,7 +151,10 @@ getter 0xbdfa0, cases 0xbdfce–0xbe1ae]:
 
 ## 6. Apply and the switch (Known unless marked)
 
-Calvados never sends 0x0A; this is for completeness.
+The earbud updater stops at staging. This section describes the earbud
+handler. The [A3122 case transfer](a3122-case-relay.md) sends one 0x0A to
+downstream endpoint 1 after both the Rap reply and the case image stage.
+
 - 0x0A → `FUN_000bc390` [rkof 0xbc390–0xbc3d8]: from transport 0x10/0x11 only (else flags 6).
   If staged > active (`bfd5c`, `1082e4`) → `FUN_00086b1c` (NVRAM writes: chimeVol, pse_var,
   hpVar3, fprox, pme_var, aaStren, ysmode, …; Inferred: pre-reboot save) [0x86b1c–0x86ce6];

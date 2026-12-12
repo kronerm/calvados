@@ -173,6 +173,7 @@ def check(archive, builder, client):
         # a synthetic challenge, then pulls the host's signed IM4M response.
         for order, active_outcome in (("im4m-first", "ticket"),
                                       ("rose-first", "ticket"),
+                                      ("rose-first", "ticket-rejected"),
                                       ("im4m-first", "refused")):
             (directory / "order").write_text(order)
             (directory / "active-outcome").write_text(active_outcome)
@@ -180,7 +181,7 @@ def check(archive, builder, client):
             keepalive.unlink(missing_ok=True)
             server.requests.clear()
             server.RequestHandlerClass = WaitForKeepalive
-            server.reply = (expected if active_outcome == "ticket"
+            server.reply = (expected if active_outcome != "refused"
                             else b"STATUS=94&MESSAGE=REFUSED")
             result = subprocess.run(
                 [harness, "--ignored", "--exact",

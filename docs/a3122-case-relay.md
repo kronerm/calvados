@@ -1,6 +1,12 @@
 # AirPods Pro 3 case relay on Linux
 
 The A3122 charging case and A3064 earbuds have separate 9B47 archives.
+On 10 December 2026 a case running 8B34 installed 9B47 via an A3064
+primary on CachyOS. A new connection confirmed case tag 5 `9.1.47.0`.
+See [how to run the Linux command](#linux-session-diagnostic) and the
+[hardware observations](#hardware-observations) for the individual attempts.
+
+## Finding the case
 An A3063 primary on 8B34 announced downstream endpoint 1 when the lid
 closed during an earbud update. That endpoint answered discovery with
 status 0 and protocol 5, followed by running firmware 8.1.34. This capture
@@ -265,17 +271,27 @@ simulated primary and case and the original Apple 9B47 archives. Keeping
 Bluetooth connected across a physical lid closure and installing the
 update through an A3065 primary still need a hardware test.
 
-When endpoint 1 appears and is identified, the host offers the unmodified
-Apple A3122 9B47 archive through the primary earbud. It serves requested
+A conflicting model before the offer releases the primary hold and
+disarms this invocation. An unanswered model query follows the two-second
+rule above. Check the physical case model before running the command.
+
+Once the route is eligible and the active version is older, the host offers
+the unmodified Apple A3122 9B47 image through the primary earbud. It serves requested
 stock case bytes, including all of ROSE. If the case offers an IM4M challenge,
 Calvados reads it and builds an Apple Rap request from the case's ECID,
 challenge fields and the package's measured ROSE components. If Apple returns
 a usable ticket, the controller offers it as a new dynamic IM4M asset and
 waits for the case's processing result before accepting parent
-staging. It acknowledges parent processing (`0x0F`), then sends one Apply
-Staged Assets request (`0x0A`) on that same relay and checks the exact `0x0B`
-response. Status 0 with flags 1 reports success; the running version must
-still be read from a new session. If the relay drops before the response, the
+staging. A refusal by Apple ends the signing attempt. If Apple issues
+a ticket and the case rejects it, Calvados acknowledges that rejection,
+withdraws the parent and releases the hold. It logs the case flags separately.
+
+On success it acknowledges parent processing (`0x0F`), then sends one Apply
+Staged Assets request (`0x0A`) on the same relay. Only a successful write
+of that request starts the 30-second wait for `0x0B`. A response in the
+same incoming batch as the staged notification is too early. Status 0
+with flags 1 reports success. Read the running version in a new session
+to verify installation. If the relay drops before the response, the
 Apply result is unknown and the command does not retry blindly. A case
 already reporting 9B47 or newer receives no stock offer. An explicit
 `calvados firmware cancel` disarms this invocation across reconnects,

@@ -1,6 +1,6 @@
 //! Serve range requests for a single case asset in memory. Selecting and
 //! authenticating the case, making the offer and driving a transport belong
-//! to the caller. The Linux and Android engines do not start a case transfer.
+//! to the caller. Only the explicit Linux case command starts this transfer.
 
 use super::{
     CASE, DATA_RESPONSE_FIELDS, HEADER_LEN, MAX_MESSAGE, Message, Received, UNKNOWN_ASSET,

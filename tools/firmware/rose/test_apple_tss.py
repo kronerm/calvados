@@ -1,6 +1,5 @@
 """Use the real curl client against a private, loopback-only TLS fixture."""
 
-import hashlib
 import http.server
 import ssl
 import subprocess
@@ -12,6 +11,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import apple_tss
+from daemon_signer import _check_runtime
 
 
 class Fixture(http.server.BaseHTTPRequestHandler):
@@ -75,9 +75,19 @@ class AppleTransport(unittest.TestCase):
         cls.server, cls.cert = cls.enterClassContext(local_tss())
 
     def test_pki_root_fingerprint(self):
-        der = ssl.PEM_cert_to_DER_cert(apple_tss._APPLE_ROOT.read_text())
-        self.assertEqual(hashlib.sha256(der).hexdigest(),
-                         "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024")
+        apple_tss.check_apple_root()
+
+    def test_preflight_rejects_wrong_or_extra_certificate(self):
+        apple = apple_tss._APPLE_ROOT.read_bytes()
+        other = self.cert.read_bytes()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "root.pem"
+            for pem in (other, apple + other, b"broken"):
+                with self.subTest(length=len(pem)), patch.object(apple_tss, "_APPLE_ROOT", path):
+                    path.write_bytes(pem)
+                    with patch("daemon_signer.subprocess.run") as run:
+                        self.assertEqual(_check_runtime(Path(__file__)), 3)
+                        run.assert_not_called()
 
     def setUp(self):
         self.server.code = 200

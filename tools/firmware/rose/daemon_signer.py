@@ -103,13 +103,11 @@ def _controller(channel, worker):
 def _check_runtime(worker):
     # Load the same trust store and resolve the native helper's shared symbols
     # before the controller opens a Bluetooth session.
-    import ssl
-
-    from apple_tss import _APPLE_ROOT
+    from apple_tss import check_apple_root
 
     try:
-        ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cafile=_APPLE_ROOT)
-    except (OSError, ssl.SSLError):
+        check_apple_root()
+    except (OSError, ValueError):
         return 3
     try:
         curl = subprocess.run(["/usr/bin/curl", "--disable", "--version"], env={},

@@ -578,6 +578,14 @@ fn log_case_completion(outcome: rap_session::Completion) {
         rap_session::Completion::ApplyUnconfirmed => tracing::warn!(
             target: "calvados::rap", "A3122 Apply outcome unknown; verify running version before retry"
         ),
+        rap_session::Completion::TicketRejected(flags) => tracing::warn!(
+            target: "calvados::rap", flags = format_args!("{flags:#06x}"),
+            processing = ?protocol::uarp::Processing::of(flags),
+            "A3122 rejected the Rap ticket"
+        ),
+        rap_session::Completion::WrongCaseModel => tracing::warn!(
+            target: "calvados::rap", "case model does not match A3122, releasing the earbud hold"
+        ),
         rap_session::Completion::NoUpgrade(running) => tracing::info!(
             target: "calvados::rap", %running,
             "A3122 running version is already 9B47 or newer; no firmware offered"
@@ -650,7 +658,9 @@ async fn perform(
     match effect {
         Effect::Send(bytes) => {
             if let Some(session) = session {
-                session.stream.send(&bytes).await?;
+                let sent = session.stream.send(&bytes).await?;
+                // Only complete packets can advance the relay's send state.
+                anyhow::ensure!(sent == bytes.len(), "incomplete AACP packet write");
                 if daemon
                     .rap
                     .as_ref()

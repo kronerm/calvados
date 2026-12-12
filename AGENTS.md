@@ -189,8 +189,10 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   [len 4]`, four u32). In (`Received`): 0x04 as `RunningVersion`, 0x06,
   0x09 with `Processing` flags (low byte 1 staged, 2 denied, 3 abandoned, 4
   corrupt; the reason above), 0x0D, 0x17; the rest only logged. Data
-  responses carry at most `MAX_DATA`. **No apply (0x0A) message exists;
-  keep it that way.** The Python tools use the GATT characteristic
+  responses carry at most `MAX_DATA`. The earbud updater never sends
+  Apply (0x0A). Only the explicit Linux A3122 transfer sends it, on
+  downstream 1 after the Rap reply and parent have staged. The Python
+  tools use the GATT characteristic
   (`94110001-…`, one-byte fragment header); calvados doesn't.
 - `superbinary.rs` — `Package`: a `firmware.uarp` checked as the pods
   check it (format ≤ 4, header length 0x2c, binary length within the

@@ -1,14 +1,28 @@
 """HTTPS transport for an already validated Rap request from the current session."""
 
 import fcntl
+import hashlib
 import os
+import ssl
 import subprocess
 from pathlib import Path
 
 
 _ENDPOINT = "https://gs.apple.com/TSS/controller?action=2"
 _APPLE_ROOT = Path(__file__).with_name("apple-root.pem").resolve()
+_APPLE_ROOT_SHA256 = "b0b1730ecbc7ff4505142c49f1295e6eda6bcaed7e2c68c5be91b5a11001f024"
 _LIMIT = 1 << 20
+
+
+def check_apple_root():
+    """Reject the wrong CA or a combined bundle before starting the relay."""
+    pem = _APPLE_ROOT.read_text(encoding="ascii")
+    if pem.count("-----BEGIN ") != 1:
+        raise ValueError("expected a single certificate")
+    der = ssl.PEM_cert_to_DER_cert(pem)
+    if hashlib.sha256(der).hexdigest() != _APPLE_ROOT_SHA256:
+        raise ValueError("unexpected Apple root certificate")
+    ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT).load_verify_locations(cadata=pem)
 
 
 def post_request(request: bytes) -> bytes:

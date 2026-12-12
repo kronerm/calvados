@@ -38,6 +38,7 @@ pub struct CaseApply {
 enum State {
     #[default]
     Idle,
+    Queued(Vec<u8>),
     AwaitingResponse,
     Answered,
 }
@@ -45,19 +46,29 @@ enum State {
 impl CaseApply {
     /// Return a single 0x0A to endpoint 1. Inner and outer message IDs belong
     /// to different sequences and must come from their existing owners.
+    /// Call [`Self::mark_sent`] only after the transport writes this message.
     pub fn request(&mut self, inner_id: u16, outer_id: u16) -> Option<Vec<u8>> {
         if !matches!(self.state, State::Idle) {
             return None;
         }
-        self.state = State::AwaitingResponse;
         let inner = Message::ApplyStaged.encode(inner_id);
-        Some(
-            Message::Relay {
-                downstream: CASE,
-                message: &inner,
-            }
-            .encode(outer_id),
-        )
+        let request = Message::Relay {
+            downstream: CASE,
+            message: &inner,
+        }
+        .encode(outer_id);
+        self.state = State::Queued(request.clone());
+        Some(request)
+    }
+
+    /// A read may contain several messages. A response buffered alongside
+    /// the parent's staging notification cannot answer this pending write.
+    pub fn mark_sent(&mut self, outer: &[u8]) -> bool {
+        if !matches!(&self.state, State::Queued(request) if request == outer) {
+            return false;
+        }
+        self.state = State::AwaitingResponse;
+        true
     }
 
     pub fn awaiting_response(&self) -> bool {
@@ -147,8 +158,13 @@ mod tests {
     fn one_apply_uses_both_owned_message_ids() {
         let mut apply = CaseApply::default();
         let request = apply.request(42, 51).unwrap();
-        assert_eq!(hex::encode(request), "001b000800330001000a0000002a");
+        assert_eq!(hex::encode(&request), "001b000800330001000a0000002a");
         assert!(apply.request(43, 52).is_none());
+        assert!(!apply.awaiting_response());
+        let other = CaseApply::default().request(42, 52).unwrap();
+        assert!(!apply.mark_sent(&other));
+        assert!(apply.mark_sent(&request));
+        assert!(!apply.mark_sent(&request));
         assert!(apply.awaiting_response());
     }
 
@@ -157,7 +173,9 @@ mod tests {
         let mut apply = CaseApply::default();
         let good = response(CASE, 0x0b, &[0, 0, 0x12, 0x34]);
         assert_eq!(apply.receive(&good), None, "unsolicited reply");
-        apply.request(1, 2).unwrap();
+        let request = apply.request(1, 2).unwrap();
+        assert_eq!(apply.receive(&good), None, "queued but not sent");
+        assert!(apply.mark_sent(&request));
         assert_eq!(apply.receive(&response(2, 0x0b, &[0, 0, 0, 0])), None);
         assert_eq!(apply.receive(&response(CASE, 9, &[0, 0, 0, 0])), None);
         assert_eq!(apply.receive(&response(CASE, 0x0b, &[0, 0])), None);

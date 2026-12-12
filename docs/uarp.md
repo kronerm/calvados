@@ -131,6 +131,22 @@ lengths in the requests. In the other direction, when reading the case's
 704-byte `IM4M`, the host requested 224 bytes at offset 0. The case
 returned 206, so the next request started at 206.
 
+**Timing.** In each capture the case requested 2,028,412 stock bytes in
+9,925 reads. Every reply matched the requested slice of the 9B47
+SuperBinary. The interval from the first stock request to the last stock
+reply includes the intervening IM4M exchange. The table uses the host's
+AACP trace timestamps. The last two columns measure each incoming request
+to its logged outgoing response, before any subsequent wait for the case.
+
+| Session | Stock interval | Median | 95th percentile |
+| --- | ---: | ---: | ---: |
+| Staged without Apply | 899.16 s | 283 µs | 392 µs |
+| Apply and fresh readback | 902.93 s | 298 µs | 407 µs |
+
+In the second session those 9,925 intervals summed to 2.93 s. The logs
+cannot separate Bluetooth scheduling, the primary relay and case processing
+in the remaining time. The case selected the sizes and offsets in both runs.
+
 **Decoding case metrics.** One case `MTIC` offer (flags `0x000a`) yielded
 a 7,573-byte format-2 SuperBinary with six payloads, all tagged `MTIC`.
 Five payloads carried two metadata TLVs. Type `0x20158200` contained the
@@ -173,9 +189,10 @@ details). Only over AACP 0x4F, and only once the session has settled and
   case (downstream 1). The ordinary bud updater sends no 0x0A or solicitation.
 - The A3122 relay mode sends one 0x0A to downstream 1 in the same session,
   only after both the case's stock asset and its device-bound Rap reply report
-  fully staged. It queues the final 0x0F before 0x0A and waits for the matching
-  0x0B. Status 0 with flags 1 reports successful application; status 0 with
-  flags 3 means a restart is needed. Other values do not confirm application.
+  fully staged. It queues the final 0x0F before 0x0A and accepts a 0x0B
+  only after the transport has written that exact Apply request. Status 0
+  with flags 1 reports successful application. Status 0 with flags 3 means
+  a restart is needed. Other values do not confirm application.
   Even after flags 1, read the running version on the restarted case to
   confirm installation.
   If the relay drops before 0x0B, the outcome is unknown and the client does

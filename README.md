@@ -234,6 +234,11 @@ payload requiring a case-specific Rap ticket.
 reports the requirement. `calvados daemon-rap PAIRED_BT_ADDRESS ZIP` remains a
 diagnostic that does not start a transfer.
 
+The live case command sends device-specific signing fields, including
+the case ECID and nonce hash, to Apple's signing service. It can also
+acknowledge a crash report (`CRSH`), which may let the case discard it.
+Keep raw traces and signing data private.
+
 The case updater uses the same D-Bus name as the regular daemon. If your
 user service is running, stop it for this session. Substitute the paired
 earbud address and the paths to the two original 9B47 archives, case first:
@@ -243,14 +248,18 @@ systemctl --user stop calvados
 calvados daemon-case-9b47 PAIRED_BT_ADDRESS CASE_ZIP BUDS_ZIP
 ```
 
-Begin with both earbuds seated, the case powered by USB-C and the lid open. The command
-keeps the primary earbud's Bluetooth link across lid closure by offering the
-A3064 image, serving at most 10% of its original FTAB without staging it.
+Begin with both earbuds seated, USB-C power connected and the lid open.
+The command keeps the primary earbud connected across lid closure by
+offering the A3064 image. It serves at most 10% of its original FTAB
+without staging it.
 If the session pauses after connecting, the daemon reports what the primary
 is waiting for. In particular, battery notifications can arrive before the
 AACP Device Information message that identifies the earbud model.
-Close the lid when Calvados reports the hold ready. The case then appears as
-downstream endpoint 1. Calvados checks its active version, serves the original
+After the lid closes, watch for downstream endpoint 1. In the successful
+run, about 15 minutes elapsed between the first case firmware request and
+the last stock reply.
+Leave the case closed and powered during the transfer and installation.
+Calvados checks the active case version, serves the original
 A3122 firmware including all of ROSE, reads the case's IM4M challenge and
 requests a Rap ticket from Apple's signing service. After the case processes
 the ticket and stages the parent asset, the client acknowledges processing
@@ -258,8 +267,11 @@ the ticket and stages the parent asset, the client acknowledges processing
 `0x0B` response. It does not offer 9B47 when the case already reports that
 version or newer. The normal earbud updater and Android do not enter this
 opt-in path. To cancel before Apply, run `calvados firmware cancel` in
-another terminal. A new attempt requires a new invocation. After the
-session, exit the foreground daemon with Ctrl-C and restore the service
+another terminal. A new attempt requires a new invocation. If the link
+drops after Apply, check the running case version in a fresh session before
+considering another attempt. The earbud version cannot confirm installation
+on the case. After the session, exit the foreground daemon with Ctrl-C
+and restore the service
 with `systemctl --user start calvados` if it was running before.
 
 This firmware path is experimental and provided as is, without warranty.

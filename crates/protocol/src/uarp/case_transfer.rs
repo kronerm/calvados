@@ -506,7 +506,8 @@ impl<'a> CaseTransfer<'a> {
 
     /// Apply only after the parent and its device-bound Rap reply have both
     /// staged on this relay. The preceding ProcessingAck is returned by
-    /// `receive_checked`; callers must queue it before this request.
+    /// `receive_checked`. Queue it first, then call [`CaseApply::mark_sent`]
+    /// with the Apply message only after the transport has written it.
     pub fn apply_staged(&mut self, apply: &mut CaseApply, outer_id: u16) -> Option<Vec<u8>> {
         if !self.connected
             || self.phase != Phase::Staged
