@@ -201,6 +201,11 @@ AirPods talk to one updater at a time. If they stop answering, disconnect
 other hosts, close and reopen the case, then retry. A second Calvados
 device can follow the progress.
 
+The percentage estimates how far through the firmware table the earbuds
+have read. Requesting the same block again leaves the estimate unchanged.
+After a reconnect it can drop if the earbuds restart at an earlier block.
+Wait for “Staged” even if the display already reads 100%.
+
 **How safe is it?** Calvados checks for a newer earbud release before
 offering it. The AirPods verify and install the firmware themselves.
 Linux updates have been verified on AirPods Pro 2 (USB-C) from 9A348 to
