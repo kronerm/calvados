@@ -238,6 +238,22 @@ transition into Sniff was observed. That is too little to compare power
 policies. These sessions carried no firmware and cannot explain the
 98 ms gaps between a firmware response and the next request on 8B34.
 
+**Power and relay lifetime.** On the same pair with the lid open, the
+case reported `Charging → Discharging → Charging` as USB-C was unplugged
+and reconnected. All three levels stayed at 100% and both buds reported
+`Charging` throughout. In another session, putting the right bud back
+produced a case reading of `255/Disconnected` followed 153 ms later by
+`100/Charging`. A disconnected level is unavailable. The UI can retain
+the last known percentage. Both actual updates used external power.
+
+Three read-only sessions used A3064 as primary with USB-C connected at
+lid closure. From the endpoint announcement, the AACP `0x08` peer flag
+cleared at 2.258, 2.193 and 2.187 s. Its meaning here is uncertain. The
+reader stopped sending at that change. In the last two sessions it kept
+listening until the socket closed at 28.289 and 28.280 s. In the last
+session three extra version replies arrived at 0.967, 1.523 and 2.098 s.
+We have no evidence that the endpoint would still answer at 28 s.
+
 ## Calvados (controller side)
 
 `protocol::{uarp, superbinary, update}` and the engine (AGENTS.md has the

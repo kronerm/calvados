@@ -4,6 +4,8 @@ use anyhow::{Context, Result, ensure};
 use bluer::{Device, UuidExt};
 use protocol::firmware::Version;
 
+mod att;
+
 const DEVICE_INFORMATION: u16 = 0x180a;
 const MODEL_NUMBER: u16 = 0x2a24;
 const FIRMWARE_REVISION: u16 = 0x2a26;
@@ -14,13 +16,26 @@ pub(super) struct Identity {
     pub firmware: String,
 }
 
-pub(super) async fn read(device: &Device) -> Result<Identity> {
+async fn check_peer(device: &Device) -> Result<()> {
     ensure!(
         device.is_paired().await? && device.is_connected().await?,
         "GATT peer must be paired and connected"
     );
+    Ok(())
+}
+
+pub(super) async fn read(
+    device: &Device,
+    local: std::io::Result<bluer::Address>,
+) -> Result<Identity> {
+    check_peer(device).await?;
+    let services = device.services().await?;
+    if services.is_empty() {
+        tracing::info!(target: "calvados::rap", "BlueZ resolved no GATT services, reading DIS over BR/EDR ATT");
+        return att::read(device, local.context("AACP adapter unavailable")?).await;
+    }
     let mut information = None;
-    for service in device.services().await? {
+    for service in services {
         if service.uuid().await?.as_u16() == Some(DEVICE_INFORMATION) && service.primary().await? {
             ensure!(
                 information.replace(service).is_none(),

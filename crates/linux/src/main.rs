@@ -286,7 +286,7 @@ impl<'a> Aacp<'a> {
             Self::Up(session) => {
                 let packets = receive(&session.stream, &mut session.buf);
                 if let Some(bridge) = session.rap.as_mut()
-                    && let Some(read) = bridge.gatt_read(&session.device)
+                    && let Some(read) = bridge.gatt_read(&session.device, &session.stream)
                 {
                     tokio::select! {
                         biased;

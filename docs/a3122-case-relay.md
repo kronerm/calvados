@@ -244,6 +244,8 @@ temporary offer and retires it after about 30 minutes. Start with both
 earbuds seated, USB-C power connected and the lid open. When Calvados
 reports that the earbud hold is ready, close the lid.
 
+### Identifying the primary
+
 The AACP role report (`0x08`) identifies the active side. The primary
 normally also supplies its model in Device Information (`0x1D`). If that
 message is missing, the case update command reads Model Number (`2A24`)
@@ -265,17 +267,24 @@ case reply, a cached firmware version or a missing characteristic cannot
 authorize an offer. The log identifies the successful fallback as
 `GATT DIS + primary UARP`. A role change or reconnect requires new evidence.
 
-Calvados observed these DIS characteristics on [a Pro 2 USB-C pair](firmware.md#gatt).
-The Pro 3 fallback was tested offline with simulated DIS reads. The test
-pairs a virtual A3065 running 8B41 with an A3122 running 8A357 and reaches
-the stock 9B47 case offer without injecting a `0x1D` packet. Which values
-physical A3065 earbuds expose, and which side serves DIS, remain unverified.
+On one Pro 3 pair, BlueZ reported `ServicesResolved=true` with no GATT
+services. In that specific case the daemon opens a BR/EDR ATT channel
+on the AACP adapter to the paired peer. It uses
+[Find By Type Value and Read By Type](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core_v7.0/out/en/host/attributeprotocol-att--specification.html)
+to locate one primary DIS and read both values within its handle range.
+It checks the rest of each range for duplicates. A nonempty BlueZ service
+list with missing or ambiguous fields, a resolution error or an invalid
+ATT reply leaves the daemon waiting for AACP identity.
 
-A3065 uses the [same earbud image as A3064](uarp.md#airpods-pro-3-on-linux), so it can be offered
-the same bounded hold. The A3065 path has been exercised offline with a
-simulated primary and case and the original Apple 9B47 archives. Keeping
-Bluetooth connected across a physical lid closure and installing the
-update through an A3065 primary still need a hardware test.
+A separate reader obtained both values four times on 9B47, twice per
+primary. In three of those trials the BlueZ reader could not find DIS on
+the same connection. The reader queried the two types across all handles.
+The stricter service discovery above and the complete path without
+`0x1D` have only been tested offline. In the controller test a virtual
+A3065 on 8B41 and an A3122 on 8A357 reached the case offer with the two
+original 9B47 archives. No physical A3065 was available.
+
+### Case transfer
 
 A conflicting model before the offer releases the primary hold and
 disarms this invocation. An unanswered model query follows the two-second

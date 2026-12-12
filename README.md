@@ -234,6 +234,9 @@ tested only in software with the original 9B47 archives. If AACP Device
 Information (`0x1D`) is missing, the daemon can also read the paired device's
 GATT model and firmware revision. It checks the firmware train against the
 active primary's own UARP reply before offering the shared earbud image.
+If BlueZ resolves the connection but lists no GATT services, the daemon
+tries [direct Device Information reads](docs/a3122-case-relay.md#identifying-the-primary)
+on the same Bluetooth adapter. If identification fails, leave the lid open.
 The log shows the primary side, reported model and image separately.
 Seeing `model="A3063"` with `package="A3064"` is expected.
 Keep the lid open until the log says `case may now be closed`.
@@ -259,7 +262,10 @@ systemctl --user stop calvados
 calvados daemon-case-9b47 PAIRED_BT_ADDRESS CASE_ZIP BUDS_ZIP
 ```
 
-Begin with both earbuds seated, USB-C power connected and the lid open.
+Fully charge the case and both earbuds. Start with both earbuds seated,
+USB-C power connected and the lid open. If the daemon says
+`check USB-C power before closing the case`, verify the cable and power source. This
+warning uses the last case reading and does not pause the update.
 The command keeps the primary earbud connected across lid closure by
 offering the A3064 image. It serves at most 10% of its original FTAB
 without staging it.

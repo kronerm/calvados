@@ -15,7 +15,7 @@ use std::sync::{
 use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, ensure};
-use protocol::aacp::{Bud, Packet};
+use protocol::aacp::{BatteryInfo, Bud, ChargingStatus, Packet};
 use protocol::engine::{Effect, Engine};
 use protocol::firmware::{ExactVersion, Version};
 use protocol::superbinary::Package;
@@ -432,6 +432,20 @@ impl std::fmt::Display for HoldWait {
     }
 }
 
+// Only the case reported discharging when USB-C was unplugged. A
+// disconnected entry can hold a cached percentage, even at 100%.
+fn power_warning(case: Option<BatteryInfo>) -> Option<&'static str> {
+    match case
+        .filter(|info| info.level <= 100)
+        .and_then(|info| info.status)
+    {
+        Some(ChargingStatus::Charging) => None,
+        Some(ChargingStatus::Discharging) => Some("case last reported discharging"),
+        Some(ChargingStatus::NotCharging) => Some("case last reported not charging"),
+        _ => Some("case power status unavailable"),
+    }
+}
+
 type DisRead = futures_util::future::BoxFuture<'static, Result<Identity>>;
 
 #[derive(Default)]
@@ -502,7 +516,11 @@ impl RapBridge {
 
     /// Owned by this route: disconnect, a role change or native identification
     /// drops the in-flight read. BlueZ can take time to resolve its services.
-    pub fn gatt_read(&mut self, device: &bluer::Device) -> Option<&mut DisRead> {
+    pub fn gatt_read(
+        &mut self,
+        device: &bluer::Device,
+        stream: &bluer::l2cap::SeqPacket,
+    ) -> Option<&mut DisRead> {
         if !self.config.update_case
             || self.primary.is_none()
             || self.primary_model_reported
@@ -513,8 +531,9 @@ impl RapBridge {
         }
         if matches!(self.dis, DisLookup::Idle) {
             let device = device.clone();
+            let local = stream.as_ref().local_addr().map(|addr| addr.addr);
             self.dis = DisLookup::Reading(Box::pin(async move {
-                tokio::time::timeout(Duration::from_secs(30), gatt_identity::read(&device))
+                tokio::time::timeout(Duration::from_secs(30), gatt_identity::read(&device, local))
                     .await
                     .context("GATT identity read timed out")?
             }));
@@ -612,6 +631,9 @@ impl RapBridge {
         match start {
             Ok(effects) => {
                 self.hold_started = true;
+                if let Some(reason) = power_warning(engine.state().battery.case) {
+                    tracing::warn!(target: "calvados::rap", reason, "check USB-C power before closing the case");
+                }
                 let (model, source) = match &self.dis {
                     DisLookup::Ready(id) if !self.primary_model_reported => {
                         (Some(id.model.as_str()), "GATT DIS + primary UARP")
@@ -1487,6 +1509,30 @@ mod diagnostic_tests {
     use std::os::unix::process::CommandExt as _;
     use std::process::{Command, Stdio};
     use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn case_power_advice_ignores_cached_and_invalid_levels() {
+        use protocol::aacp::{BatteryComponent, BatteryInfo, ChargingStatus::*};
+
+        let advice = |level, status| {
+            super::power_warning(Some(BatteryInfo {
+                component: BatteryComponent::Case,
+                level,
+                status,
+            }))
+        };
+        let unknown = super::power_warning(None);
+        assert!(unknown.is_some());
+        assert_eq!(advice(100, Some(Disconnected)), unknown);
+        assert_eq!(advice(255, Some(Charging)), unknown);
+        assert_eq!(advice(100, None), unknown);
+        assert_eq!(
+            advice(100, Some(Discharging)),
+            Some("case last reported discharging")
+        );
+        assert!(advice(100, Some(NotCharging)).is_some());
+        assert_eq!(advice(100, Some(Charging)), None);
+    }
 
     #[test]
     fn challenge_capture_is_private_and_never_overwrites() {
