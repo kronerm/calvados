@@ -251,6 +251,12 @@ and Firmware Revision (`2A26`) from the paired BlueZ device's primary
 Device Information Service (`180A`). It calls `ReadValue` on both
 characteristics. A3063, A3064 and A3065 all use the A3064 earbud image.
 
+The hold log records `side` from the role report, `model` from the indicated
+`source`, and `package` for the shared A3064 image. In one session the side
+read Left while the model field read A3063. Fresh connections reported
+A3064 on the left and A3063 on the right. The timing of the earlier
+identity report is unknown. Do not infer the primary from the ZIP name.
+
 GATT identifies the paired product. To check the active primary separately,
 the daemon asks it for UARP information tag 5 on AACP. Its major and minor
 version must match the packed GATT revision. A fresh AACP firmware string,

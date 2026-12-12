@@ -843,27 +843,190 @@ fn case_offer_requires_an_older_running_version_on_this_relay() {
 
 #[test]
 #[ignore = "run with tools/firmware/rose/run-offline.sh and the pinned Apple case ZIP"]
-fn losing_the_case_endpoint_while_apply_is_pending_is_not_success() {
-    let mut harness = VirtualCase::new(RapBridge::for_update_test(
-        test_path("A3122_9B47_ZIP"),
-        PathBuf::new(),
-        PathBuf::new(),
-    ));
-    let primary = data_frame(device_status::PRIMARY_BUD_OPCODE, &[1, 0, 1, 1]);
-    assert!(harness.receive_case(&primary).is_empty());
-    let package = std::sync::Arc::clone(&harness.bridge.config.package);
-    let (case, _) =
-        protocol::uarp::case_transfer::CaseTransfer::offer_rap_owned(package, 7, 242, 5, 6)
-            .unwrap();
-    harness.bridge.case = Some(case);
-    let apply = harness.bridge.apply.request(6, 7).unwrap();
-    harness.send_host(&uarp::frame(&apply));
-    let removed = message(0x19, 8, &CASE.to_be_bytes());
-    assert!(harness.receive_case(&uarp::frame(&removed)).is_empty());
-    assert_eq!(
-        harness.bridge.take_terminal(),
-        Some(Completion::ApplyUnconfirmed)
-    );
+fn case_denial_is_terminal_with_uarp_5_or_6_in_either_identity_order() {
+    let path = test_path("A3122_9B47_ZIP");
+    for protocol_version in [5, 6] {
+        for version_first in [true, false] {
+            for current in [true, false] {
+                let mut h = VirtualCase::new(RapBridge::for_update_test(
+                    path.clone(),
+                    PathBuf::new(),
+                    PathBuf::new(),
+                ));
+                query_case(&mut h);
+                assert!(h.case_message(2, &[0, 0, 0, protocol_version]).is_empty());
+                let version = if current {
+                    [9, 1, 47, 0]
+                } else {
+                    [8, 1, 34, 0]
+                };
+                let replies = if version_first {
+                    assert!(running_reply(&mut h, version).is_empty());
+                    model_reply(&mut h, 0, b"AirPods Charging Case")
+                } else {
+                    assert!(model_reply(&mut h, 0, b"AirPods Charging Case").is_empty());
+                    running_reply(&mut h, version)
+                };
+                if current {
+                    assert!(replies.is_empty());
+                    assert_eq!(
+                        h.bridge.take_terminal(),
+                        Some(Completion::NoUpgrade("9.1.47".parse().unwrap()))
+                    );
+                    continue;
+                }
+                assert_eq!(replies.len(), 1);
+                h.send_host(&replies[0]);
+                let offer = inner(&replies[0]);
+                assert!(h.case_message(13, &offer[6..]).is_empty());
+                let denied = h.case_message(9, &[0, 7, 2, 2]);
+                assert_eq!(denied.len(), 1);
+                let ack = inner(&denied[0]);
+                assert_eq!(word16(&ack[..2]), 15);
+                assert_eq!(&ack[6..], &[0, 7, 2, 2]);
+                h.send_host(&denied[0]);
+                assert_eq!(
+                    h.bridge.take_terminal(),
+                    Some(Completion::Transfer(Phase::Rejected(0x0202)))
+                );
+                assert!(h.case_message(6, &[0, 7, 0, 0, 0, 0, 0, 44]).is_empty());
+                assert!(h.poll().1.is_empty());
+            }
+        }
+    }
+}
+
+// A queued frame can still be discarded. Once Apply reaches the transport,
+// a lost response leaves the installation outcome unknown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Checkpoint {
+    Discovery,
+    Model,
+    OfferQueued,
+    OfferSent,
+    OfferEchoed,
+    DataQueued,
+    DataSent,
+    TicketProcessed,
+    Staged,
+    StageAckSent,
+    ApplySent,
+}
+
+fn advance_to(h: &mut VirtualCase, point: Checkpoint) -> Option<Completion> {
+    use Checkpoint::*;
+    let interrupted = Some(Completion::Transfer(Phase::Interrupted));
+    match point {
+        TicketProcessed | Staged | StageAckSent | ApplySent => {
+            ready_to_stage(h);
+            if point == TicketProcessed {
+                return interrupted;
+            }
+            let frames = h.case_message(9, &[0, 7, 0, 1]);
+            let [ack, apply] = frames.as_slice() else {
+                panic!("expected staging acknowledgement and Apply")
+            };
+            if point != Staged {
+                h.send_host(ack);
+            }
+            if point == ApplySent {
+                h.send_host(apply);
+                return Some(Completion::ApplyUnconfirmed);
+            }
+            Some(Completion::Transfer(Phase::Staged))
+        }
+        Discovery | Model | OfferQueued | OfferSent | OfferEchoed | DataQueued | DataSent => {
+            query_case(h);
+            if point == Discovery {
+                return None;
+            }
+            assert!(model_reply(h, 0, b"AirPods Charging Case").is_empty());
+            if point == Model {
+                return None;
+            }
+            let frames = running_reply(h, [8, 1, 34, 0]);
+            let [offer] = frames.as_slice() else {
+                panic!("expected one case offer")
+            };
+            if point != OfferQueued {
+                h.send_host(offer);
+            }
+            if matches!(point, OfferEchoed | DataQueued | DataSent) {
+                assert!(h.case_message(13, &inner(offer)[6..]).is_empty());
+            }
+            if matches!(point, DataQueued | DataSent) {
+                let package = std::sync::Arc::clone(&h.bridge.config.package);
+                let reply = stock_reply(h, 7, 0, 44, package.read(0, 44).unwrap());
+                if point == DataSent {
+                    h.send_host(&reply);
+                }
+            }
+            interrupted
+        }
+    }
+}
+
+#[test]
+#[ignore = "run with tools/firmware/rose/run-offline.sh and the pinned Apple case ZIP"]
+fn losing_the_route_discards_pending_frames_and_preserves_the_last_confirmed_state() {
+    use Checkpoint::*;
+    #[derive(Debug)]
+    enum Loss {
+        Disconnect,
+        Removal,
+        Sync,
+        PrimaryChange,
+    }
+    let archive = test_path("A3122_9B47_ZIP");
+    for point in [
+        Discovery,
+        Model,
+        OfferQueued,
+        OfferSent,
+        OfferEchoed,
+        DataQueued,
+        DataSent,
+        TicketProcessed,
+        Staged,
+        StageAckSent,
+        ApplySent,
+    ] {
+        for loss in [
+            Loss::Disconnect,
+            Loss::Removal,
+            Loss::Sync,
+            Loss::PrimaryChange,
+        ] {
+            let mut h = VirtualCase::new(RapBridge::for_update_test(
+                archive.clone(),
+                PathBuf::new(),
+                PathBuf::new(),
+            ));
+            let expected = advance_to(&mut h, point);
+            match loss {
+                Loss::Disconnect => h.bridge.end(),
+                Loss::Removal => {
+                    let removed = message(0x19, 40, &CASE.to_be_bytes());
+                    assert!(h.receive_case(&uarp::frame(&removed)).is_empty());
+                }
+                Loss::Sync => assert!(h.case_message(0, &[]).is_empty()),
+                Loss::PrimaryChange => {
+                    let changed = data_frame(device_status::PRIMARY_BUD_OPCODE, &[2, 0, 1, 1]);
+                    assert!(h.receive_case(&changed).is_empty());
+                }
+            }
+            assert!(
+                h.bridge.case.is_none() && h.bridge.transfer.is_none(),
+                "{point:?} {loss:?}"
+            );
+            // Late data, staging and Apply messages belong to the old route.
+            assert!(h.case_message(6, &[0, 7, 0, 0, 0, 0, 0, 44]).is_empty());
+            assert!(h.case_message(9, &[0, 7, 0, 1]).is_empty());
+            assert!(h.case_message(11, &[0, 0, 0, 0]).is_empty());
+            assert!(h.poll().1.is_empty());
+            assert_eq!(h.bridge.take_terminal(), expected, "{point:?} {loss:?}");
+        }
+    }
 }
 
 fn controller_config() -> std::sync::Arc<super::Config> {

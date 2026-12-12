@@ -233,6 +233,8 @@ tested only in software with the original 9B47 archives. If AACP Device
 Information (`0x1D`) is missing, the daemon can also read the paired device's
 GATT model and firmware revision. It checks the firmware train against the
 active primary's own UARP reply before offering the shared earbud image.
+The log shows the primary side, reported model and image separately.
+Seeing `model="A3063"` with `package="A3064"` is expected.
 Keep the lid open until the log says `case may now be closed`.
 
 In the hardware run, with the earbuds on 9B47, the case reported 8B34

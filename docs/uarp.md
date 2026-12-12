@@ -207,6 +207,31 @@ of the two modes was reversed in the second session. These reads are
 host-initiated. During a firmware transfer the accessory chooses when
 to issue its next `0x06`. The client sent no unsolicited firmware data.
 
+**Three outstanding information requests.** In seven more sessions on the
+same pair, a Linux client asked the A3122 for the active version (tag 5),
+staged version (6) and last error (8), in that order. With two reads in
+flight it sent the third as soon as the first reply arrived. All 42 sets
+returned in order. The client checked the status, tag and length of each
+reply and both versions. It did not interpret the eight error bytes.
+
+| Maximum outstanding | Sets | Median for all three | Range |
+| ---: | ---: | ---: | ---: |
+| 1 | 14 | 279.2 ms | 185.8–330.2 ms |
+| 2 | 14 | 175.0 ms | 66.9–290.0 ms |
+| 3 | 14 | 112.8 ms | 27.9–133.7 ms |
+
+**Controller timing.** Four sessions had HCI timestamps in both directions.
+For sequential tag 5 reads, the median from outgoing to incoming ACL was
+9.90 ms on the primary (16 reads) and 83.70 ms on the case (8 reads).
+The next sequential case request left the host a median 0.325 ms after
+the previous reply (16 intervals). Events were matched by link, direction,
+time window, count and size. No packet bodies were saved.
+
+A case read took up to 110.6 ms with the link in Active mode. Only one
+transition into Sniff was observed. That is too little to compare power
+policies. These sessions carried no firmware and cannot explain the
+98 ms gaps between a firmware response and the next request on 8B34.
+
 ## Calvados (controller side)
 
 `protocol::{uarp, superbinary, update}` and the engine (AGENTS.md has the

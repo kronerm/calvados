@@ -25,6 +25,14 @@ descriptor and a synthetic withdrawal at the first ROSE request, as in
 the early diagnostic. Later live runs served the full payload. The suite
 includes the extractor tests for repeated telemetry maps.
 
+The virtual case also exercises 44 interruptions. At each of 11 points
+from discovery through the Apply write, it drops the link, removes the
+endpoint, sends Sync or switches primary. Delayed requests and replies
+must leave the outcome unchanged. An unsent Apply leaves the image staged.
+If Apply was sent and the reply is lost, the result is `ApplyUnconfirmed`.
+Separate tests cover UARP 5 and 6, both orders of the model and version
+replies, and an offer echo followed by denial (`0x0202`).
+
 The offline `progress.py` reader matches each reply to a pending offset
 and requested length. It tracks up to 256 outstanding reads, including
 retries, and discards them on a stock or wildcard withdrawal. This limit

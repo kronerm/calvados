@@ -580,9 +580,10 @@ impl RapBridge {
         let Some(package) = self.config.buds.as_ref() else {
             return Vec::new();
         };
-        let start = if self.primary.is_none() {
+        let Some(side) = self.primary else {
             return self.wait_for_hold(HoldWait::PrimaryRole);
-        } else if self.primary_model_reported {
+        };
+        let start = if self.primary_model_reported {
             engine.start_case_relay_hold(package, now)
         } else if let DisLookup::Ready(id) = &self.dis {
             if self
@@ -617,7 +618,11 @@ impl RapBridge {
                     }
                     _ => (engine.state().firmware.model.as_deref(), "AACP"),
                 };
-                tracing::info!(target: "calvados::rap", model, source, "A3064 link hold offered; waiting for the primary's acknowledgement");
+                tracing::info!(
+                    target: "calvados::rap",
+                    ?side, model, source, package = "A3064",
+                    "earbud link hold offered, waiting for the primary's acknowledgement"
+                );
                 effects
             }
             Err(reason) => self.wait_for_hold(HoldWait::Refused(reason)),
@@ -638,7 +643,7 @@ impl RapBridge {
             if self.case.is_some() {
                 self.invalidate_case_frames();
                 self.fail_active();
-                tracing::info!(target: "calvados::rap", "A3064 hold ended before the case transfer completed");
+                tracing::info!(target: "calvados::rap", "earbud hold ended before the case transfer completed");
             } else {
                 self.end();
             }
@@ -646,7 +651,7 @@ impl RapBridge {
         }
         if self.hold_started && !self.hold_acknowledged && ready {
             self.hold_acknowledged = true;
-            tracing::info!(target: "calvados::rap", "A3064 hold accepted and capped; case may now be closed");
+            tracing::info!(target: "calvados::rap", "earbud hold accepted and capped, case may now be closed");
         }
     }
 
