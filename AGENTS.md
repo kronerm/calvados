@@ -173,8 +173,9 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   `7.1.21` when exact, else `7.1 (6663)`, else the raw string. The catalog
   side is `firmware-fetch`'s `catalog`: `url`, `models` (a product's models,
   served one first: AirPods Pro 2 USB-C asks A3048, the case A2968, then
-  A3047, which gets a 403; Pro 3 buds A3063/A3064 ask A3064 first; an
-  unknown model only itself) and `parse` (the
+  A3047, which gets a 403. Pro 3 buds A3063/A3064 ask A3064 first.
+  A3065 asks only A3064. Unknown models ask only for themselves) and
+  `parse` (the
   `plist` crate; the newest of `Assets`: `FirmwareVersionMajor`/`Minor`/
   `Release`, `Build`). A3064 encodes 9.1 as 91; the matching build train
   supplies the release number. Its A3122 case has a separate catalog.
@@ -182,8 +183,8 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   opcode 0x4F (`[len 2 LE]` + one whole message, ≤ 1007 bytes, no fragment
   header; `Packet::Uarp`; Apple hosts' route, the pods' transport 0xd).
   Messages are `[type 2] [len 2] [id 2]`, big-endian. Out (`Message`): Sync,
-  version discovery proposing 6, the buds' and the case's cap (the case
-  takes offers only at 6), the offer 0x05, data response 0x07, rescind
+  version discovery proposing 6 (Pro 2 case offers require 6 on 9A348,
+  A3122 answered 5 on 8B34), the offer 0x05, data response 0x07, rescind
   0x0C, the acks 0x0F and 0x18, the downstream relay 0x1B (`[id 2]` + a
   whole message), and the running-version query (tag 5: `[status 2] [tag 4]
   [len 4]`, four u32). In (`Received`): 0x04 as `RunningVersion`, 0x06,
@@ -267,7 +268,7 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   (`Engine::release_known`, `identify`; see `firmware.rs`), and a settled
   session asks it over UARP (`VersionQuery`) only when no 0x1D came and
   it's unknown (`Engine::firmware_known`, in memory), or when its staged
-  update waits for the new version, and only while it's the sole host
+  update waits for the new version on a new transport. Ask only as the sole host
   connected (`DeviceState::sole_host`; re-checked on every packet, so once
   the other leaves); the answer goes through `running_firmware`. A host
   that identified the version tells its peers (`News::Firmware`), since a
@@ -477,9 +478,11 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   answer). When the catalog supplies `_Measurement-SHA256`, verify the ZIP
   before extraction and on each cache hit. Its cache path is
   `$XDG_CACHE_HOME/calvados/<sha256>.zip`; without a catalog digest, fetch
-  fresh. In both paths, extract `AssetData/Firmware.acsw/firmware.uarp`,
-  check the SuperBinary and its release version, and send `Input::Package`
-  with the ID from the request that started the fetch. D-Bus: `Firmware`
+  fresh. Read the build with a 4 KiB HTTP range cache scoped to one ZIP.
+  For extraction, follow `FirmwareBundle` and `FirmwareImageFile` from the
+  plists. Only missing declarations use the legacy defaults `Firmware.acsw`
+  and `firmware.uarp`. Check the SuperBinary and its version, then send
+  `Input::Package` with the ID from the request that started the fetch. D-Bus: `Firmware`
   (`7.1.21`, or `7.1 (6663)` without UARP), `LatestFirmware` (`9.0.348 (9A348)`, empty
   until checked), `FirmwareUpdate`, `StartUpdate` (fails with the
   refusal's text; the package is fetched after it returns), `CancelUpdate`,
