@@ -977,6 +977,17 @@ impl Engine {
         }
     }
 
+    /// The user asks for the audio here, with nothing playing yet (a game,
+    /// whose sound no player announces). Whatever the other host plays and
+    /// whether automatic switching is on: it's asked for.
+    pub fn take_audio(&mut self, now: Instant) -> Vec<Effect> {
+        if self.session().is_none() {
+            return Vec::new();
+        }
+        tracing::info!("take: asked for");
+        self.take(now)
+    }
+
     /// Media started playing on this host: take the audio, like Apple's
     /// automatic switching. Not while the other host is on a call, nor before
     /// the pods have said what's playing (a session without the state burst).
@@ -1109,7 +1120,9 @@ impl Engine {
         let Ownership::Claiming(handoff) = self.ownership() else {
             return Vec::new();
         };
-        let stream = match self.streaming_here() {
+        // Nothing plays here (a take asked for): no stream to wait for.
+        let silent = matches!(self.local_audio, LocalAudio::Silent);
+        let stream = match silent || self.streaming_here() {
             true => Stream::Unwatched,
             false => Stream::Awaited {
                 restarts: 0,
@@ -2059,9 +2072,35 @@ mod tests {
     }
 
     #[test]
+    fn a_take_asked_for_claims_and_waits_for_no_stream() {
+        let mut e = engine();
+        feed(&mut e, CONNECTED_DEVICES);
+        e.set(Setting::AutoSwitch, false);
+        assert_eq!(sends(&e.take_audio(now())), 4);
+        assert_eq!(feed(&mut e, &set_ownership(true)), [Effect::RouteAudio]);
+        assert!(matches!(e.ownership(), Ownership::Owning(_)));
+        assert!(e.take_audio(now()).is_empty(), "held already");
+        let restarted = std::iter::from_fn(|| {
+            let at = e.next_wake()?;
+            Some(e.tick(at))
+        })
+        .take(30)
+        .any(|fx| fx.contains(&Effect::RestartStream));
+        assert!(!restarted);
+    }
+
+    #[test]
+    fn a_take_asked_for_needs_a_session() {
+        let mut e = engine();
+        e.disconnected(now());
+        assert!(e.take_audio(now()).is_empty());
+    }
+
+    #[test]
     fn a_stalled_stream_is_restarted_a_few_times() {
         let mut e = engine();
         feed(&mut e, CONNECTED_DEVICES);
+        e.local_audio = LocalAudio::Media;
         e.take(now());
         feed(&mut e, &set_ownership(true));
         let checks = std::iter::from_fn(|| {

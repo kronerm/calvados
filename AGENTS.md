@@ -598,6 +598,8 @@ texts are written twice. A change to one side needs the other:
 - the update's line (`display::update`, `format.update`: "Updating
   firmware… 40 %", "Staged: close the lid", …, a peer's with " · <host>";
   in the panel it takes the firmware line's place);
+- "Take over", the panel's only (its header, on standby): the
+  notification has none (see the ownership model);
 - the update's button ("Update" when a newer release is known and no host
   updates, "Cancel" while this host's runs: `format.updateAction` and the
   notification's action, `UpdateAction`, which says "Update firmware" and
@@ -644,8 +646,8 @@ burst: docs/session-start.md.
   connects again); BlueZ retries only after a timeout (0x08), not after a
   primary handover (0x15); and the BLE monitor reports an advertiser only
   when first found.
-- **Taking audio** happens only automatically: media or a call starting
-  here (automatic switching, below; there's no manual take), or when this
+- **Taking audio** happens automatically: media or a call starting
+  here (automatic switching, below), or when this
   host is the only one connected (`DeviceState::hosts`) and a bud is out of
   the case (not `is_stowed`; pods connected while charging once took the
   audio from other headphones). The latter is checked at connect, when a
@@ -653,6 +655,15 @@ burst: docs/session-start.md.
   handshake), and when another host leaves; it sends nothing to the
   firmware (no peer to hand off from), sets `Owning` and emits
   `RouteAudio`.
+- **A take asked for** (`Engine::take_audio`; Linux only: D-Bus
+  `TakeAudio`, `calvados take`, the panel's "Take over" beside "Standby"):
+  for sound no player announces (a game), since the profile is `off` on
+  standby. The same claim and handoff as media starting, whatever the
+  other host plays and with automatic switching off; nothing plays yet, so
+  no stream check (`confirm`: `LocalAudio::Silent`). Not on Android: the
+  hook starts the A2DP stream at the claim, and a started, silent stream
+  is what the pods pause after 3 s (and asserted on, on 9A348; see the pod
+  reboots).
 - **Who's connected.** A session joining pods that already have hosts gets
   `DeviceConnection` (0x0C; role 1 = host, 2 = bud) for every connected
   device *before* the list, so hosts stay unknown until the list; on a
@@ -1003,6 +1014,8 @@ README's credits when work from elsewhere is used.
 - Find My is closed: no host path to the case's sound, pairing needs
   Apple (docs/features.md, docs/firmware.md). Finding by signal strength
   was built and removed.
+- Untested on the laptop: "Take over" (Dec 21; `calvados take` with the
+  phone playing, then a game's sound).
 - Untested on the devices: the panel at 400 px, More's headings on both
   UIs (the notification's page height), the adaptive level as 0/50/100,
   `News::Name`.

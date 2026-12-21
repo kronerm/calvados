@@ -254,6 +254,14 @@ impl CalvadosService {
             .map_err(|_| stopping())
     }
 
+    /// Take the audio to this host with nothing playing yet (a game):
+    /// what media starting here does by itself. `OwnershipPhase` follows.
+    fn take_audio(&self) -> zbus::fdo::Result<()> {
+        self.ensure_connected()?;
+        tracing::info!("D-Bus: take the audio");
+        self.0.inputs.send(Input::Take).map_err(|_| stopping())
+    }
+
     /// `not-owning` | `claiming` | `owning`
     #[zbus(property)]
     fn ownership_phase(&self) -> String {

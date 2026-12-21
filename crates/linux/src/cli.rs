@@ -1,5 +1,5 @@
-//! `calvados watch`, `calvados set …` and `calvados firmware …`: clients of
-//! the running daemon's D-Bus object, for scripts and shells that can run a
+//! `calvados watch`, `calvados take`, `calvados set …` and `calvados
+//! firmware …`: clients of the running daemon's D-Bus object, for scripts and shells that can run a
 //! command but can't speak D-Bus (e.g. Noctalia plugins), and for people.
 
 use std::io::Write as _;
@@ -16,6 +16,7 @@ use crate::dbus::{self, WireComponent, WirePeerUpdate, WireUpdate};
 const USAGE: &str = "\
 usage: calvados                      run the daemon
        calvados watch                print the state as JSON, one line per change
+       calvados take                 take the AirPods' audio to this computer
        calvados set auto-switch|auto-connect on|off|toggle
        calvados set noise anc|transparency|adaptive|next
        calvados set cycle anc,transparency,adaptive   press and hold's modes (two at least)
@@ -75,6 +76,7 @@ trait Calvados {
     fn pods(&self) -> zbus::Result<std::collections::HashMap<String, String>>;
     fn set_pod(&self, name: &str, value: &str) -> zbus::Result<()>;
     fn rename(&self, name: &str) -> zbus::Result<()>;
+    fn take_audio(&self) -> zbus::Result<()>;
     #[zbus(property)]
     fn auto_switch(&self) -> zbus::Result<bool>;
     #[zbus(property)]
@@ -125,6 +127,7 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
             proxy.set_cycle(&names).await.map_err(failure)
         }
         ["set", "pod", name, value] => proxy.set_pod(name, value).await.map_err(failure),
+        ["take"] => proxy.take_audio().await.map_err(failure),
         ["rename", name] => proxy.rename(name).await.map_err(failure),
         ["firmware", "status"] => firmware_status(&proxy).await,
         ["firmware", "update"] => firmware_update(&bus, &proxy).await,

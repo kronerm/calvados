@@ -65,6 +65,8 @@ enum Input {
     Set(Setting, bool),
     /// Takes effect once the pods echo it back.
     Noise(NoiseControlMode),
+    /// Take the audio here, asked for.
+    Take,
     /// The press-and-hold cycle.
     Cycle(Cycle),
     /// An Apple device advertising nearby, with its manufacturer data (from
@@ -280,6 +282,7 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                     Vec::new()
                 }
                 Input::Noise(mode) => engine.set_noise_mode(mode),
+                Input::Take => engine.take_audio(Instant::now()),
                 Input::Cycle(cycle) => engine.set_cycle(cycle),
                 Input::Nearby(address, advertisement) => engine.nearby(
                     address.0,

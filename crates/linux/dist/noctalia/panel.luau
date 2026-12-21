@@ -24,7 +24,7 @@ local function header()
   local title = not running and "Calvados isn't running"
     or (state.name ~= "" and state.name or "AirPods")
   local status = not running and "" or (connected and format.ownership(state) or "Not connected")
-  return ui.row({ gap = 10, align = "center" }, {
+  local row = {
     ui.glyph({
       name = "device-airpods",
       size = 22,
@@ -35,7 +35,22 @@ local function header()
       text = status,
       color = state.ownership == "owning" and "primary" or "on_surface_variant",
     }),
-  })
+  }
+  -- On standby: take the audio here with nothing playing yet (a game).
+  if connected and state.ownership == "not-owning" then
+    table.insert(row, ui.row({
+      key = "take",
+      paddingH = 10,
+      paddingV = 4,
+      radius = 8,
+      border = "outline",
+      borderWidth = 1,
+      onClick = function()
+        noctalia.runAsync({ "calvados", "take" })
+      end,
+    }, { ui.label({ text = "Take over", fontSize = 12, maxLines = 1 }) }))
+  end
+  return ui.row({ gap = 10, align = "center" }, row)
 end
 
 -- A column per component; `placeGlyph` (buds only) marks where it is.
