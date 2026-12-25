@@ -25,7 +25,16 @@ const SAMPLE: usize = size_of::<f32>();
 const STAMP_STEP: u32 = 180;
 /// Held before playing out, against the radio's jitter: the pods send four
 /// units every 30 ms.
-const PREFILL: usize = 8 * SAMPLES_PER_UNIT;
+const PREFILL: usize = 12 * SAMPLES_PER_UNIT;
+/// How far the reading rate follows the ring's level: the pods' clock and
+/// the graph's drift apart, and without it the ring runs dry or over
+/// every so often. A second of excess would be 10 %, capped at
+/// [`MAX_PULL`].
+const PULL: f64 = 0.1;
+const MAX_PULL: f64 = 0.005;
+/// The level is averaged over about this many reads: frames come in
+/// bursts of four units.
+const LEVEL_READS: f64 = 64.0;
 /// More than this waiting means the reader fell behind (clocks drift, a
 /// burst after a stall): skipped down to [`PREFILL`].
 const BEHIND: usize = 32 * SAMPLES_PER_UNIT;
@@ -49,13 +58,21 @@ pub struct Mic {
 
 impl Mic {
     pub fn spawn() -> Self {
+        Self::named("calvados_input")
+    }
+
+    /// With the source's node name: a test's must not be the daemon's (a
+    /// recorder aimed at it started the real uplink, Dec 25).
+    fn named(node: &'static str) -> Self {
         let (messages, rx) = pw::channel::channel();
         let (recording, recording_rx) = watch::channel(false);
-        let spawned = std::thread::Builder::new().name("mic".into()).spawn(|| {
-            if let Err(e) = run(rx, recording) {
-                tracing::warn!("PipeWire unavailable, no microphone: {e:#}");
-            }
-        });
+        let spawned = std::thread::Builder::new()
+            .name("mic".into())
+            .spawn(move || {
+                if let Err(e) = run(rx, recording, node) {
+                    tracing::warn!("PipeWire unavailable, no microphone: {e:#}");
+                }
+            });
         if let Err(e) = spawned {
             tracing::warn!("microphone thread: {e}");
         }
@@ -137,6 +154,8 @@ struct Playout {
     primed: bool,
     /// A recorder just linked: what waited is old.
     flush: Arc<AtomicBool>,
+    /// What waits after a read, averaged; `None` until primed.
+    level: Option<f64>,
     stats: Arc<Stats>,
 }
 
@@ -186,6 +205,20 @@ impl Playout {
             self.stats.dry.fetch_add(1, Ordering::Relaxed);
         }
         self.primed &= take == wanted;
+        self.level = self.primed.then(|| {
+            let now = self.samples.slots() as f64;
+            let level = self.level.unwrap_or(PREFILL as f64);
+            level + (now - level) / LEVEL_READS
+        });
+    }
+
+    /// How fast the graph should read, for `pw_stream_set_rate` (above 1
+    /// is slower: 1.05 read 5 % fewer samples a second, measured): faster
+    /// while more than [`PREFILL`] waits, slower while less.
+    fn rate(&self) -> f64 {
+        let excess = self.level.map_or(0.0, |level| level - PREFILL as f64);
+        let pull = (excess / f64::from(RATE) * PULL).clamp(-MAX_PULL, MAX_PULL);
+        1.0 / (1.0 + pull)
     }
 
     fn skip(&mut self, samples: usize) {
@@ -195,7 +228,11 @@ impl Playout {
     }
 }
 
-fn run(rx: pw::channel::Receiver<Message>, recording: watch::Sender<bool>) -> anyhow::Result<()> {
+fn run(
+    rx: pw::channel::Receiver<Message>,
+    recording: watch::Sender<bool>,
+    node: &'static str,
+) -> anyhow::Result<()> {
     pw::init();
     let main_loop = pw::main_loop::MainLoopRc::new(None)?;
     let context = pw::context::ContextRc::new(&main_loop, None)?;
@@ -204,7 +241,7 @@ fn run(rx: pw::channel::Receiver<Message>, recording: watch::Sender<bool>) -> an
     let _receiver = rx.attach(main_loop.loop_(), move |message| {
         let mut source = source.borrow_mut();
         match message {
-            Message::Up if source.is_none() => match open(&core, recording.clone()) {
+            Message::Up if source.is_none() => match open(&core, recording.clone(), node) {
                 Ok(opened) => *source = Some(opened),
                 Err(e) => tracing::warn!("mic: no source: {e:#}"),
             },
@@ -220,14 +257,18 @@ fn run(rx: pw::channel::Receiver<Message>, recording: watch::Sender<bool>) -> an
     Ok(())
 }
 
-fn open(core: &pw::core::CoreRc, recording: watch::Sender<bool>) -> anyhow::Result<Source> {
+fn open(
+    core: &pw::core::CoreRc,
+    recording: watch::Sender<bool>,
+    node: &str,
+) -> anyhow::Result<Source> {
     let stream = StreamRc::new(
         core.clone(),
         "calvados-mic",
         properties! {
             *pw::keys::MEDIA_TYPE => "Audio",
             *pw::keys::MEDIA_CLASS => "Audio/Source",
-            *pw::keys::NODE_NAME => "calvados_input",
+            *pw::keys::NODE_NAME => node,
             *pw::keys::NODE_DESCRIPTION => "AirPods microphone",
         },
     )?;
@@ -238,6 +279,7 @@ fn open(core: &pw::core::CoreRc, recording: watch::Sender<bool>) -> anyhow::Resu
         samples: consumer,
         primed: false,
         flush: flush.clone(),
+        level: None,
         stats: stats.clone(),
     };
     let told = stats.clone();
@@ -276,6 +318,9 @@ fn open(core: &pw::core::CoreRc, recording: watch::Sender<bool>) -> anyhow::Resu
                     requested => requested.min(out.len() / SAMPLE),
                 };
                 playout.fill(&mut out[..frames * SAMPLE]);
+                // Safety: the stream is alive (it's this callback's), and
+                // the call is realtime-safe (PipeWire 1.4).
+                unsafe { pw::sys::pw_stream_set_rate(stream.as_raw_ptr(), playout.rate()) };
                 frames * SAMPLE
             });
             let chunk = data.chunk_mut();
@@ -326,6 +371,7 @@ mod tests {
             samples: consumer,
             primed: false,
             flush: Arc::new(AtomicBool::new(false)),
+            level: None,
             stats: Arc::default(),
         };
         (producer, playout)
@@ -368,6 +414,27 @@ mod tests {
     }
 
     #[test]
+    fn the_rate_follows_the_level() {
+        let (mut producer, mut playout) = playout();
+        assert_eq!(playout.rate(), 1.0);
+        (0..PREFILL + 6400).for_each(|_| producer.push(1.0).unwrap());
+        (0..500).for_each(|_| {
+            read(&mut playout, 1);
+            producer.push(1.0).unwrap();
+        });
+        // 100 ms too much waits: read 0.5 % faster, the cap.
+        assert!(
+            (playout.rate() - 1.0 / 1.005).abs() < 1e-4,
+            "{}",
+            playout.rate()
+        );
+        let (mut producer, mut playout) = self::playout();
+        (0..PREFILL).for_each(|_| producer.push(1.0).unwrap());
+        read(&mut playout, PREFILL / 2);
+        assert!(playout.rate() > 1.0, "less than the hold waits: slower");
+    }
+
+    #[test]
     fn a_new_recorder_gets_nothing_old() {
         let (mut producer, mut playout) = playout();
         (0..PREFILL).for_each(|_| producer.push(1.0).unwrap());
@@ -386,12 +453,12 @@ mod live {
     #[test]
     #[ignore = "needs a running PipeWire and pw-record"]
     fn the_source_appears_and_reports_its_recorder() {
-        let mic = Mic::spawn();
+        let mic = Mic::named("calvados_test_input");
         let mut recording = mic.recording();
         mic.up();
         std::thread::sleep(std::time::Duration::from_secs(1));
         let mut recorder = std::process::Command::new("pw-record")
-            .args(["--target", "calvados_input", "/dev/null"])
+            .args(["--target", "calvados_test_input", "/dev/null"])
             .spawn()
             .unwrap();
         std::thread::sleep(std::time::Duration::from_secs(2));

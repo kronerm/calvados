@@ -1030,8 +1030,12 @@ impl Engine {
 
     /// Start, start again or stop the uplink, as due.
     fn check_mic(&mut self, now: Instant) -> Vec<Effect> {
-        let recording = self.recording;
         let streaming = self.streaming_here();
+        // The pods give the audio to the host that starts the uplink
+        // (Dec 25: a start on standby cut the phone's stream 0.8 s later),
+        // so only while it's ours; and nobody speaks into buds in the case.
+        let ours = matches!(self.ownership(), Ownership::Owning(_)) && !self.state.in_case();
+        let recording = self.recording && ours;
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
@@ -1049,6 +1053,10 @@ impl Engine {
                 (Mic::Failed, vec![uplink::stop()])
             }
             Mic::Starting { tries, check } if check <= now => start(tries + 1),
+            Mic::Running { .. } if !ours => {
+                tracing::info!("mic: stopping the uplink: the audio isn't here");
+                (Mic::Stopped, vec![uplink::stop()])
+            }
             Mic::Running { until: None } if !recording => {
                 let until = Some(now + MIC_LINGER);
                 (Mic::Running { until }, Vec::new())
@@ -2217,8 +2225,8 @@ mod tests {
         assert!(!restarted);
     }
 
-    /// A session past its startup, for the microphone.
-    fn answering() -> Engine {
+    /// A session past its startup, on standby.
+    fn standby() -> Engine {
         use crate::aacp::{BatteryComponent, ChargingStatus};
         let mut e = engine();
         e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), now());
@@ -2228,6 +2236,26 @@ mod tests {
         );
         feed(&mut e, CONNECTED_DEVICES);
         e
+    }
+
+    /// The same holding the audio, as the microphone needs.
+    fn answering() -> Engine {
+        let mut e = standby();
+        e.take(now());
+        feed(&mut e, &set_ownership(true));
+        e
+    }
+
+    #[test]
+    fn the_uplink_runs_only_while_the_audio_is_here() {
+        let mut e = standby();
+        assert!(e.record(true, now()).is_empty(), "it would take the audio");
+        e.take(now());
+        let fx = feed(&mut e, &set_ownership(true));
+        assert!(fx.contains(&Effect::Send(uplink::start())), "{fx:?}");
+        e.handle(mic_frame(0), now());
+        let fx = feed(&mut e, &set_ownership(false));
+        assert!(fx.contains(&Effect::Send(uplink::stop())), "{fx:?}");
     }
 
     fn mic_frame(stamp: u32) -> Packet {

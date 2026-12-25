@@ -26,7 +26,8 @@ are a tap away.
 - **Firmware updates** for the buds, from Apple's own catalog.
 - **Linux, experimental: the microphone without the headset profile.** The
   source "AirPods microphone" appears while they're connected; recording
-  from it leaves playback at full quality.
+  from it leaves playback at full quality. It works while the laptop has
+  the AirPods ("Take over", or play something first).
 
 ## Requirements
 
@@ -35,7 +36,7 @@ are a tap away.
 | AirPods | AirPods Pro 2 (other AACP AirPods may work) | AirPods Pro 2 (USB-C) |
 | Android | 12, with an Xposed framework on libxposed API 101 ([Vector] 2.1+) | 16 and 17 (Pixel 9) |
 | BlueZ | 5.60 | 5.87 |
-| PipeWire | 0.3 | 1.6.8 |
+| PipeWire | 1.4 | 1.6.8 |
 | Noctalia (optional) | 5.4 | 5.4.1 |
 
 AirPods keep a second device connected only if it identifies as an Apple

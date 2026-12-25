@@ -95,8 +95,14 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   payload can hold the frame magic, so it's walked unit by unit).
   `Activity::MIC` (0x20) is the pods' word that it runs. The engine
   (`Engine::record`, `Mic`): a recorder starts it once the session
-  answers (again after 1.5 s without audio, 3 tries, then `Failed` until
-  recording stops), the first audio frame means running, frames go out as
+  answers, only while this host holds the audio (`Owning`) and a bud is
+  out of the case, and it's stopped at once when that ends: **the pods
+  give the audio to the host that starts the uplink** (Dec 25: a start on
+  standby, and 0.8 s later the phone's A2DP stream was gone, the phone
+  told nothing but `AudioSource`), and any program that looks at the
+  sources (a mixer's meters) is a recorder. On standby the source gives
+  silence; "Take over" first. A start is sent again after 1.5 s without
+  audio (3 tries, then `Failed` until recording stops), the first audio frame means running, frames go out as
   `Effect::Mic` only while somebody records, and it's stopped 10 s after
   the last recorder left, with `Effect::RestartStream` if media plays
   here (pods found the uplink's end breaks the A2DP stream). On the pods
@@ -583,13 +589,18 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   `record`). `Effect::Mic`'s units are decoded there (`pods-aac`, a git
   dependency on superultrainc/pods pinned by commit: MIT, pure Rust, made
   for this one configuration) into an `rtrb` ring the realtime callback
-  reads: 60 ms held before playing (again after running dry), silence
-  for up to 8 lost units by their stamps, a skip down to 60 ms once 240
-  ms wait. When a recorder leaves, one line counts what went wrong
+  reads: 90 ms held before playing (again after running dry), silence
+  for up to 8 lost units by their stamps, a skip down to 90 ms once 240
+  ms wait. The pods' clock isn't the graph's, so the callback steers how
+  fast the graph reads by the ring's averaged level
+  (`pw_stream_set_rate`, PipeWire 1.4, realtime-safe; above 1 reads
+  slower: 1.05 read 60 789 samples a second for 64 170; at most 0.5 %). When a recorder leaves, one line counts what went wrong
   (`mic: the recording's faults`: `dry`, `skipped`, `lost`, `refused`).
   Not made the default source. An ignored test
   (`cargo test -p linux -- --ignored mic::live`) checks the node and the
-  recorder detection against the running PipeWire.
+  recorder detection against the running PipeWire, with a node name of
+  its own (aimed at `calvados_input` it recorded from the running daemon
+  and started the real uplink).
 - `PKGBUILD` (repo root) — Arch package built from the checkout (binary,
   the unit with `ExecStart` rewritten to `/usr/bin`, the Noctalia plugin);
   a debug build unless `CALVADOS_PROFILE` names another profile (CI:
@@ -1045,9 +1056,12 @@ README's credits when work from elsewhere is used.
 - Find My is closed: no host path to the case's sound, pairing needs
   Apple (docs/features.md, docs/firmware.md). Finding by signal strength
   was built and removed.
-- The microphone works (Dec 25), but sounds bad to the user; why isn't
-  known (the pods' own quality, or ours: dropouts would show in `mic: the
-  recording's faults`). Open too: whether A2DP started under a running
+- The microphone works (Dec 25), but sounds bad to the user, both ways:
+  dropouts (ours; since then a longer hold and the rate following the
+  pods' clock, untested: see `mic: the recording's faults`) and the pods'
+  own sound. Once the buds went into the case with the uplink running and
+  the link timed out 23 s later (0x08, not the usual 0x15); it's stopped
+  there now. Open too: whether A2DP started under a running
   uplink plays at all, and what a stop does to a playing stream.
 - Untested on the laptop: "Take over" (Dec 21; `calvados take` with the
   phone playing, then a game's sound).
