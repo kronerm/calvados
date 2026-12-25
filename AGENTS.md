@@ -99,8 +99,13 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   recording stops), the first audio frame means running, frames go out as
   `Effect::Mic` only while somebody records, and it's stopped 10 s after
   the last recorder left, with `Effect::RestartStream` if media plays
-  here (pods found the uplink's end breaks the A2DP stream). Whether the
-  pods serve it to a host that doesn't hold the audio is untested.
+  here (pods found the uplink's end breaks the A2DP stream). On the pods
+  (Dec 25, 9B47): it starts on standby too (profile `off`, the phone
+  connected; `AudioSource` then names us with `MIC` alone) and next to a
+  playing A2DP stream (`MEDIA | MIC`); the start's answer is `01 01 01`
+  after 0.25-1.0 s, the stop's `04 01` after 0.25 s; no unit lost in 16 s.
+  Media started while it ran wasn't named in `AudioSource` (it stayed
+  `MIC`), so the stream check waits while the uplink runs.
 - `aacp/crash_log.rs` — the pods' saved crash logs (docs/firmware.md, "Crash
   logs"): opcode 0x17 is `[class u32 LE] [len u16 LE]` + body, class 0x400
   from the pods, 0x200 a host's requests. A reboot leaves each crashed
@@ -580,7 +585,9 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   for this one configuration) into an `rtrb` ring the realtime callback
   reads: 60 ms held before playing (again after running dry), silence
   for up to 8 lost units by their stamps, a skip down to 60 ms once 240
-  ms wait. Not made the default source. An ignored test
+  ms wait. When a recorder leaves, one line counts what went wrong
+  (`mic: the recording's faults`: `dry`, `skipped`, `lost`, `refused`).
+  Not made the default source. An ignored test
   (`cargo test -p linux -- --ignored mic::live`) checks the node and the
   recorder detection against the running PipeWire.
 - `PKGBUILD` (repo root) — Arch package built from the checkout (binary,
@@ -1038,12 +1045,10 @@ README's credits when work from elsewhere is used.
 - Find My is closed: no host path to the case's sound, pairing needs
   Apple (docs/features.md, docs/firmware.md). Finding by signal strength
   was built and removed.
-- Untested on the pods: the microphone (Dec 25; built from pods' and
-  LibrePods' layouts, the source and recorder detection checked against
-  PipeWire only). To try: `pw-record --target calvados_input x.wav` with
-  the buds in, then the journal's `mic:` lines. Open: whether a start
-  works on standby (profile `off`), what a stop does to a playing stream,
-  and the phone's side (Android apps can't offer a microphone).
+- The microphone works (Dec 25), but sounds bad to the user; why isn't
+  known (the pods' own quality, or ours: dropouts would show in `mic: the
+  recording's faults`). Open too: whether A2DP started under a running
+  uplink plays at all, and what a stop does to a playing stream.
 - Untested on the laptop: "Take over" (Dec 21; `calvados take` with the
   phone playing, then a game's sound).
 - Untested on the devices: the panel at 400 px, More's headings on both

@@ -1282,6 +1282,7 @@ impl Engine {
         let source = self.state.audio_source;
         let Some(Session {
             ownership: Ownership::Owning(Held { stream, .. }),
+            mic,
             ..
         }) = self.session_mut()
         else {
@@ -1291,6 +1292,15 @@ impl Engine {
             return Vec::new();
         };
         if now < check {
+            return Vec::new();
+        }
+        // While the uplink runs the pods didn't name media started under
+        // it (Dec 25: six restarts, each cutting the stream): wait it out.
+        if matches!(mic, Mic::Starting { .. } | Mic::Running { .. }) {
+            *stream = Stream::Awaited {
+                restarts,
+                check: now + STREAM_WAIT,
+            };
             return Vec::new();
         }
         if streaming {
@@ -1371,7 +1381,7 @@ impl Engine {
     fn track_audio_source(&mut self, source: AudioSource) -> Vec<Effect> {
         if !source
             .kind
-            .difference(Activity::CALL | Activity::MEDIA)
+            .difference(Activity::CALL | Activity::MEDIA | Activity::MIC)
             .is_empty()
         {
             tracing::info!(?source, "audio source with unnamed activity bits");
@@ -2255,6 +2265,20 @@ mod tests {
         assert_eq!(starts, usize::from(MIC_START_TRIES) - 1);
         e.record(false, now());
         assert_eq!(e.record(true, now()), [Effect::Send(uplink::start())]);
+    }
+
+    #[test]
+    fn no_stream_restart_while_the_uplink_runs() {
+        let mut e = answering();
+        e.record(true, now());
+        e.handle(mic_frame(0), now());
+        e.local_audio = LocalAudio::Media;
+        e.take(now());
+        feed(&mut e, &set_ownership(true));
+        let restarted = (1..=5)
+            .flat_map(|n| e.tick(now() + STREAM_WAIT * n))
+            .any(|fx| matches!(fx, Effect::RestartStream));
+        assert!(!restarted);
     }
 
     #[test]

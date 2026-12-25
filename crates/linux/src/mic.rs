@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::io::Cursor;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use pipewire as pw;
 use protocol::aacp::uplink::{CONFIG, RATE, SAMPLES_PER_UNIT, Unit};
@@ -91,8 +91,7 @@ struct Source {
     decoder: pods_aac::Decoder,
     /// The stamp the next unit should carry.
     expected: Option<u32>,
-    lost: u64,
-    refused: u64,
+    stats: Arc<Stats>,
 }
 
 impl Source {
@@ -102,8 +101,7 @@ impl Source {
                 .expected
                 .map_or(0, |expected| unit.stamp.wrapping_sub(expected) / STAMP_STEP);
             if (1..=MAX_GAP).contains(&missing) {
-                self.lost += u64::from(missing);
-                tracing::debug!(missing, lost = self.lost, "mic: units lost");
+                self.stats.lost.fetch_add(missing.into(), Ordering::Relaxed);
                 (0..missing).for_each(|_| self.write(&[0.0; SAMPLES_PER_UNIT]));
             }
             self.expected = Some(unit.stamp.wrapping_add(STAMP_STEP));
@@ -114,9 +112,9 @@ impl Source {
                     self.write(&samples);
                 }
                 Err(e) => {
-                    self.refused += 1;
-                    if self.refused.is_power_of_two() {
-                        tracing::warn!(refused = self.refused, "mic: a unit didn't decode: {e}");
+                    let refused = self.stats.refused.fetch_add(1, Ordering::Relaxed) + 1;
+                    if refused.is_power_of_two() {
+                        tracing::warn!(refused, "mic: a unit didn't decode: {e}");
                     }
                     self.write(&[0.0; SAMPLES_PER_UNIT]);
                 }
@@ -139,6 +137,19 @@ struct Playout {
     primed: bool,
     /// A recorder just linked: what waited is old.
     flush: Arc<AtomicBool>,
+    stats: Arc<Stats>,
+}
+
+/// What went wrong while a recorder was linked, logged when it leaves.
+#[derive(Debug, Default)]
+struct Stats {
+    /// Times the ring ran dry under the reader (silence until refilled).
+    dry: AtomicU64,
+    /// Samples skipped to catch up.
+    skipped: AtomicU64,
+    /// Units the stamps show missing, and units the decoder refused.
+    lost: AtomicU64,
+    refused: AtomicU64,
 }
 
 impl Playout {
@@ -152,6 +163,8 @@ impl Playout {
         self.primed |= waiting >= PREFILL;
         if self.primed && waiting > BEHIND {
             self.skip(waiting - PREFILL);
+            let skipped = (waiting - PREFILL) as u64;
+            self.stats.skipped.fetch_add(skipped, Ordering::Relaxed);
         }
         let wanted = out.len() / SAMPLE;
         let take = match self.primed {
@@ -169,6 +182,9 @@ impl Playout {
         }
         silent.fill(0);
         // Ran dry: hold the delay again before playing on.
+        if self.primed && take < wanted {
+            self.stats.dry.fetch_add(1, Ordering::Relaxed);
+        }
         self.primed &= take == wanted;
     }
 
@@ -217,11 +233,14 @@ fn open(core: &pw::core::CoreRc, recording: watch::Sender<bool>) -> anyhow::Resu
     )?;
     let (producer, consumer) = rtrb::RingBuffer::new(RING);
     let flush = Arc::new(AtomicBool::new(false));
+    let stats = Arc::new(Stats::default());
     let playout = Playout {
         samples: consumer,
         primed: false,
         flush: flush.clone(),
+        stats: stats.clone(),
     };
+    let told = stats.clone();
     let listener = stream
         .add_local_listener_with_user_data(playout)
         .state_changed(move |_, _, old, new| {
@@ -229,6 +248,16 @@ fn open(core: &pw::core::CoreRc, recording: watch::Sender<bool>) -> anyhow::Resu
             let streaming = matches!(new, StreamState::Streaming);
             if streaming {
                 flush.store(true, Ordering::Relaxed);
+            }
+            if matches!(old, StreamState::Streaming) {
+                let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
+                tracing::info!(
+                    dry = take(&told.dry),
+                    skipped = take(&told.skipped),
+                    lost = take(&told.lost),
+                    refused = take(&told.refused),
+                    "mic: the recording's faults"
+                );
             }
             recording
                 .send_if_modified(|recording| std::mem::replace(recording, streaming) != streaming);
@@ -283,8 +312,7 @@ fn open(core: &pw::core::CoreRc, recording: watch::Sender<bool>) -> anyhow::Resu
         decoder: pods_aac::Decoder::with_config(&CONFIG)
             .map_err(|e| anyhow::anyhow!("the AAC decoder: {e}"))?,
         expected: None,
-        lost: 0,
-        refused: 0,
+        stats,
     })
 }
 
@@ -298,6 +326,7 @@ mod tests {
             samples: consumer,
             primed: false,
             flush: Arc::new(AtomicBool::new(false)),
+            stats: Arc::default(),
         };
         (producer, playout)
     }
