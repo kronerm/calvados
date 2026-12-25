@@ -100,8 +100,19 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   give the audio to the host that starts the uplink** (Dec 25: a start on
   standby, and 0.8 s later the phone's A2DP stream was gone, the phone
   told nothing but `AudioSource`), and any program that looks at the
-  sources (a mixer's meters) is a recorder. On standby the source gives
-  silence; "Take over" first. A start is sent again after 1.5 s without
+  sources (a mixer's meters) is a recorder. So the source is offered
+  only while `Owning` (Linux' loop: `Mic::up`/`down`); "Take over" first.
+  **An uplink must never be left running**: the pods keep it for that
+  host across a link loss and a new session, sending its audio again
+  unasked, and the other host then gets no audio from its takes (Dec 25:
+  a link timed out with it running; 15 minutes later the phone's takes
+  were silent, `AudioSource` still naming the laptop with `MIC`; two
+  stops in the new session got no answer, a start got audio 3 ms later
+  without its answer; only disconnecting the laptop on purpose cleared
+  it). Hence the stop when the audio leaves, at the daemon's exit
+  (`Engine::closing`), and whenever the pods name us with `MIC` while we
+  run none (`stale_uplink`; whether that stop is obeyed is open, it
+  wasn't on Dec 25). A start is sent again after 1.5 s without
   audio (3 tries, then `Failed` until recording stops), the first audio frame means running, frames go out as
   `Effect::Mic` only while somebody records, and it's stopped 10 s after
   the last recorder left, with `Effect::RestartStream` if media plays
@@ -584,7 +595,7 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   connected) for `mpris.rs`.
 - `mic.rs` — the source `calvados_input` ("AirPods microphone"), a
   PipeWire stream of class `Audio/Source` (64 kHz mono F32) on its own
-  thread and main loop, there while a session is up. Its state
+  thread and main loop, there while this host holds the audio. Its state
   `Streaming` is a recorder linked (`Mic::recording`, the engine's
   `record`). `Effect::Mic`'s units are decoded there (`pods-aac`, a git
   dependency on superultrainc/pods pinned by commit: MIT, pure Rust, made
@@ -1061,7 +1072,8 @@ README's credits when work from elsewhere is used.
   pods' clock, untested: see `mic: the recording's faults`) and the pods'
   own sound. Once the buds went into the case with the uplink running and
   the link timed out 23 s later (0x08, not the usual 0x15); it's stopped
-  there now. Open too: whether A2DP started under a running
+  there now. Open: how to end an uplink the pods kept from an earlier
+  session, short of disconnecting (see `aacp/uplink.rs` above); whether A2DP started under a running
   uplink plays at all, and what a stop does to a playing stream.
 - Untested on the laptop: "Take over" (Dec 21; `calvados take` with the
   phone playing, then a game's sound).

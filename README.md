@@ -25,9 +25,9 @@ are a tap away.
   the stem's press and swipe behavior, the name and more.
 - **Firmware updates** for the buds, from Apple's own catalog.
 - **Linux, experimental: the microphone without the headset profile.** The
-  source "AirPods microphone" appears while they're connected; recording
-  from it leaves playback at full quality. It works while the laptop has
-  the AirPods ("Take over", or play something first).
+  source "AirPods microphone" is there while the laptop has the AirPods
+  ("Take over", or play something first); recording from it leaves
+  playback at full quality.
 
 ## Requirements
 

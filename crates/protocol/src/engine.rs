@@ -816,7 +816,11 @@ impl Engine {
                 }
                 reaction
             }
-            Packet::AudioSource(source) => self.track_audio_source(source),
+            Packet::AudioSource(source) => self
+                .stale_uplink(source)
+                .into_iter()
+                .chain(self.track_audio_source(source))
+                .collect(),
             Packet::ProximityKeys(keys) => keys
                 .iter()
                 .filter_map(|key| {
@@ -1026,6 +1030,33 @@ impl Engine {
     pub fn record(&mut self, recording: bool, now: Instant) -> Vec<Effect> {
         self.recording = recording;
         self.check_mic(now)
+    }
+
+    /// The daemon is stopping: stop a running uplink, which the pods would
+    /// keep running for this host, the audio with it.
+    pub fn closing(&mut self) -> Vec<Effect> {
+        let Some(session) = self.session_mut() else {
+            return Vec::new();
+        };
+        match std::mem::take(&mut session.mic) {
+            Mic::Starting { .. } | Mic::Running { .. } => vec![Effect::Send(uplink::stop())],
+            Mic::Stopped | Mic::Failed => Vec::new(),
+        }
+    }
+
+    /// The pods run an uplink for us that we don't: left from a session
+    /// that ended without a stop (they keep it across a reconnect, and the
+    /// other host then gets no audio: Dec 25). Stop it, once per report.
+    fn stale_uplink(&mut self, source: AudioSource) -> Vec<Effect> {
+        let ours = self.local_mac.get() == Some(source.mac) && source.kind.contains(Activity::MIC);
+        let stopped = self
+            .session()
+            .is_some_and(|session| matches!(session.mic, Mic::Stopped | Mic::Failed));
+        if !(ours && stopped) {
+            return Vec::new();
+        }
+        tracing::warn!("mic: the pods run an uplink for us that we didn't start: stopping it");
+        vec![Effect::Send(uplink::stop())]
     }
 
     /// Start, start again or stop the uplink, as due.
@@ -2244,6 +2275,19 @@ mod tests {
         e.take(now());
         feed(&mut e, &set_ownership(true));
         e
+    }
+
+    #[test]
+    fn an_uplink_left_running_is_stopped() {
+        let mut e = standby();
+        let fx = e.handle(source(mac(LOCAL), Activity::MIC), now());
+        assert_eq!(fx, [Effect::Send(uplink::stop())]);
+        let mut e = answering();
+        e.record(true, now());
+        let fx = e.handle(source(mac(LOCAL), Activity::MIC), now());
+        assert!(!fx.contains(&Effect::Send(uplink::stop())), "ours: {fx:?}");
+        assert_eq!(e.closing(), [Effect::Send(uplink::stop())]);
+        assert!(e.closing().is_empty());
     }
 
     #[test]

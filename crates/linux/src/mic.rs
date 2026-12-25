@@ -1,5 +1,5 @@
 //! The pods' microphone as a PipeWire source (`calvados_input`, "AirPods
-//! microphone"), there while a session is up: the uplink's AAC-ELD frames
+//! microphone"), there while this host holds the audio: the uplink's AAC-ELD frames
 //! ([`protocol::aacp::uplink`]) decoded to 64 kHz mono, next to A2DP, with
 //! no headset profile. A recorder linking to it is what starts the uplink
 //! ([`Mic::recording`]). On its own thread and main loop.

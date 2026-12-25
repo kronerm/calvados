@@ -22,7 +22,7 @@ use anyhow::Context as _;
 use protocol::MacAddress;
 use protocol::aacp::{Cycle, NoiseControlMode, Packet, Uplink};
 use protocol::connection::AIRPODS_PSM;
-use protocol::engine::{Effect, Engine, LocalAudio};
+use protocol::engine::{Effect, Engine, LocalAudio, Ownership};
 use protocol::firmware::Release;
 use protocol::pod_settings::PodSetting;
 use protocol::protocol::parse_datagram;
@@ -160,10 +160,7 @@ async fn daemon() -> anyhow::Result<()> {
         .context("claiming dev.kroner.Calvados on the session bus (already running?)")?;
     presence::spawn(daemon.clone());
 
-    tokio::select! {
-        () = run(&daemon, engine, &mut received) => {}
-        () = shutdown_signal() => tracing::info!("shutdown signal received, exiting"),
-    }
+    run(&daemon, engine, &mut received).await;
     Ok(())
 }
 
@@ -239,7 +236,6 @@ impl<'a> Aacp<'a> {
             Self::Attaching(_) => tracing::info!("attaching failed: {reason:#}"),
             Self::Up(_) => {
                 tracing::info!("AACP connection ended: {reason:#}");
-                daemon.mic.down();
                 engine.disconnected(Instant::now());
             }
         }
@@ -253,6 +249,10 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
     let mut aacp = Aacp::attach(daemon, Duration::ZERO);
     let mut playback = daemon.media.as_ref().map(mpris::Media::playback);
     let mut recording = daemon.mic.recording();
+    let mut shutdown = std::pin::pin!(shutdown_signal());
+    // The source is offered while the audio is here: the pods give the
+    // audio to the host that starts the uplink.
+    let mut offered = false;
     let mut catalog = firmware::Catalog::new();
     loop {
         let model = engine.state().firmware.model.as_deref();
@@ -263,13 +263,24 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
             &engine,
             model.and_then(|model| catalog.latest(model)),
         ));
+        let offer = engine.is_connected() && matches!(engine.ownership(), Ownership::Owning(_));
+        if std::mem::replace(&mut offered, offer) != offer {
+            match offer {
+                true => daemon.mic.up(),
+                false => daemon.mic.down(),
+            }
+        }
         let wake = engine.next_wake().map(tokio::time::Instant::from_std);
         let effects = tokio::select! {
-            arrived = aacp.next() => match arrived {
-                Ok(Arrived::Attached(pods)) => {
-                    daemon.mic.up();
-                    engine.connected(pods, Instant::now())
+            () = &mut shutdown => {
+                tracing::info!("shutdown signal received, exiting");
+                for effect in engine.closing() {
+                    let _ = perform(daemon, aacp.session(), effect).await;
                 }
+                return;
+            }
+            arrived = aacp.next() => match arrived {
+                Ok(Arrived::Attached(pods)) => engine.connected(pods, Instant::now()),
                 Ok(Arrived::Packets(packets)) => {
                     let now = Instant::now();
                     packets
