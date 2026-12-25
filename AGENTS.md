@@ -89,6 +89,18 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   noise mode, unknown after a restart, and forgotten when the firmware
   version changes (an update resets it). Off is never offered
   (`AllowOffOption`, `0x34`, isn't set).
+- `aacp/uplink.rs` — the microphone over AACP (opcode 0x58;
+  docs/features.md): `start`/`stop`, `Uplink::Audio` (units of ER
+  AAC-ELD, 480 samples each at 64 kHz), and the frame's length (its
+  payload can hold the frame magic, so it's walked unit by unit).
+  `Activity::MIC` (0x20) is the pods' word that it runs. The engine
+  (`Engine::record`, `Mic`): a recorder starts it once the session
+  answers (again after 1.5 s without audio, 3 tries, then `Failed` until
+  recording stops), the first audio frame means running, frames go out as
+  `Effect::Mic` only while somebody records, and it's stopped 10 s after
+  the last recorder left, with `Effect::RestartStream` if media plays
+  here (pods found the uplink's end breaks the A2DP stream). Whether the
+  pods serve it to a host that doesn't hold the audio is untested.
 - `aacp/crash_log.rs` — the pods' saved crash logs (docs/firmware.md, "Crash
   logs"): opcode 0x17 is `[class u32 LE] [len u16 LE]` + body, class 0x400
   from the pods, 0x200 a host's requests. A reboot leaves each crashed
@@ -559,6 +571,18 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   starts again at once. It also publishes the PIDs of running
   `Stream/Output/Audio` nodes (`Streams`, a `watch`; `None` until
   connected) for `mpris.rs`.
+- `mic.rs` — the source `calvados_input` ("AirPods microphone"), a
+  PipeWire stream of class `Audio/Source` (64 kHz mono F32) on its own
+  thread and main loop, there while a session is up. Its state
+  `Streaming` is a recorder linked (`Mic::recording`, the engine's
+  `record`). `Effect::Mic`'s units are decoded there (`pods-aac`, a git
+  dependency on superultrainc/pods pinned by commit: MIT, pure Rust, made
+  for this one configuration) into an `rtrb` ring the realtime callback
+  reads: 60 ms held before playing (again after running dry), silence
+  for up to 8 lost units by their stamps, a skip down to 60 ms once 240
+  ms wait. Not made the default source. An ignored test
+  (`cargo test -p linux -- --ignored mic::live`) checks the node and the
+  recorder detection against the running PipeWire.
 - `PKGBUILD` (repo root) — Arch package built from the checkout (binary,
   the unit with `ExecStart` rewritten to `/usr/bin`, the Noctalia plugin);
   a debug build unless `CALVADOS_PROFILE` names another profile (CI:
@@ -1014,6 +1038,12 @@ README's credits when work from elsewhere is used.
 - Find My is closed: no host path to the case's sound, pairing needs
   Apple (docs/features.md, docs/firmware.md). Finding by signal strength
   was built and removed.
+- Untested on the pods: the microphone (Dec 25; built from pods' and
+  LibrePods' layouts, the source and recorder detection checked against
+  PipeWire only). To try: `pw-record --target calvados_input x.wav` with
+  the buds in, then the journal's `mic:` lines. Open: whether a start
+  works on standby (profile `off`), what a stop does to a playing stream,
+  and the phone's side (Android apps can't offer a microphone).
 - Untested on the laptop: "Take over" (Dec 21; `calvados take` with the
   phone playing, then a game's sound).
 - Untested on the devices: the panel at 400 px, More's headings on both

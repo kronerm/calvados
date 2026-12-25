@@ -987,7 +987,9 @@ dependencies = [
  "hex",
  "libc",
  "pipewire",
+ "pods-aac",
  "protocol",
+ "rtrb",
  "serde_json",
  "tokio",
  "tracing",
@@ -1325,6 +1327,11 @@ dependencies = [
 ]
 
 [[package]]
+name = "pods-aac"
+version = "0.0.0"
+source = "git+https://github.com/superultrainc/pods?rev=05439c2a0493b8d24775ae30a600dd4965772fd8#05439c2a0493b8d24775ae30a600dd4965772fd8"
+
+[[package]]
 name = "powerfmt"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1438,6 +1445,12 @@ dependencies = [
  "untrusted",
  "windows-sys 0.52.0",
 ]
+
+[[package]]
+name = "rtrb"
+version = "0.4.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "5974e397833d890f2f74963408e0d4a6cd8eda2f6a445ae06750291b5d7a997e"
 
 [[package]]
 name = "rustc-hash"

@@ -5,7 +5,7 @@ use crate::aacp::{
     ControlId, Cycle, HexDump, NoiseControlMode, Packet, audio_source, battery_info,
     connected_devices, connection_history, control_command, conversation_awareness,
     device_information, device_status, ear_detection, eq_data, proximity_keys, smart_routing,
-    stem_press,
+    stem_press, uplink,
 };
 use crate::uarp;
 
@@ -141,6 +141,9 @@ fn frame_length(frame: &[u8]) -> Length {
         smart_routing::OPCODE | smart_routing::RESPONSE_OPCODE => prefixed(HEADER + 6, HEADER + 8),
         // `01 [len 2] [now 8]` + events
         connection_history::OPCODE => prefixed(HEADER + 1, HEADER + 11),
+        uplink::OPCODE => {
+            uplink::frame_length(frame, is_magic).map_or(Length::Incomplete, Length::Known)
+        }
         // `[class 4] [len 2]` + body
         0x17 => prefixed(HEADER + 4, HEADER + 6),
         connected_devices::OPCODE => counted(HEADER + 2, HEADER + 3, 8), // count × 8

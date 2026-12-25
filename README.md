@@ -24,6 +24,9 @@ are a tap away.
 - **The AirPods' settings:** Conversation Awareness, Personalized Volume,
   the stem's press and swipe behavior, the name and more.
 - **Firmware updates** for the buds, from Apple's own catalog.
+- **Linux, experimental: the microphone without the headset profile.** The
+  source "AirPods microphone" appears while they're connected; recording
+  from it leaves playback at full quality.
 
 ## Requirements
 
@@ -216,11 +219,14 @@ bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 - [LibrePods]: most of what's known about the AirPods protocol, the BLE
   advertisement, and the Android approach (both Bluetooth stack hooks).
 - [openulla]: the firmware's AAP framing and command table.
+- [pods] (MIT): the microphone over AACP and its AAC-ELD decoder, which
+  calvados builds in.
 - [uarp-dump], [ftab-dump], [linden/uarp]: the firmware's container formats.
 - [Tabler Icons] (MIT): the icons.
 
 [LibrePods]: https://github.com/librepods-org/librepods
 [openulla]: https://github.com/mstampfli/openulla
+[pods]: https://github.com/superultrainc/pods
 [uarp-dump]: https://github.com/19h/uarp-dump
 [ftab-dump]: https://github.com/19h/ftab-dump
 [linden/uarp]: https://github.com/linden/uarp

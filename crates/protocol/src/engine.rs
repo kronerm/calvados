@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use crate::MacAddress;
 use crate::aacp::{
     Activity, AudioSource, ControlCommand, ControlId, CrashLog, Cycle, DeviceRole, EarDetection,
-    HandshakeStatus, KeyType, NoiseControlMode, Packet, Routing, RoutingResponse, crash_log,
+    HandshakeStatus, KeyType, NoiseControlMode, Packet, Routing, RoutingResponse, Uplink,
+    crash_log, uplink,
 };
 use crate::ble;
 use crate::firmware::{ExactVersion, Firmware, Release};
@@ -52,6 +53,13 @@ const STREAM_WAIT: Duration = Duration::from_secs(1);
 /// [`Engine::check_stream`] restarts at most this many times per take: a
 /// restart doesn't always get a START out (docs/ownership.md).
 const STREAM_RESTARTS: u8 = 10;
+
+/// How long a start of the microphone uplink waits for audio before it's
+/// sent again (superultrainc/pods measured answers up to 0.6 s).
+const MIC_START_WAIT: Duration = Duration::from_millis(1500);
+const MIC_START_TRIES: u8 = 3;
+/// How long the uplink runs on after the last recorder left.
+const MIC_LINGER: Duration = Duration::from_secs(10);
 
 /// How long a claim waits for the pods' `OwnsConnection = 1`. They answer
 /// only when the owner changes, and a host that connected first owns them
@@ -191,6 +199,8 @@ pub enum Effect {
     Pause,
     /// Resume the playback [`Effect::Pause`] paused.
     Resume,
+    /// The microphone's coded frames, in order ([`uplink::CONFIG`]).
+    Mic(Vec<uplink::Unit>),
     /// Lower this host's media volume: the user started speaking with
     /// Conversation Awareness on, while we play.
     Duck,
@@ -234,6 +244,8 @@ pub struct Engine {
     /// The session's state; after it, kept for display and the next one.
     state: DeviceState,
     local_audio: LocalAudio,
+    /// A program records from the pods' microphone ([`Engine::record`]).
+    recording: bool,
     /// This host's firmware update; kept across sessions with the same pods.
     update: Option<Update>,
     /// The pods whose crash logs this run kept: fetching doesn't clear
@@ -283,6 +295,21 @@ struct Dial {
     redials: u8,
 }
 
+/// The microphone uplink in this session ([`crate::aacp::uplink`]).
+#[derive(Debug, Clone, Copy, Default)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+enum Mic {
+    #[default]
+    Stopped,
+    /// Start sent, no audio yet; sent again at `check`, a few times.
+    Starting { tries: u8, check: Instant },
+    /// Audio comes. `until`: nobody records any more; stopped then, unless
+    /// somebody does again.
+    Running { until: Option<Instant> },
+    /// The pods never answered the starts: not again until asked anew.
+    Failed,
+}
+
 /// What lives as long as one AACP session.
 #[derive(Debug)]
 struct Session {
@@ -296,6 +323,7 @@ struct Session {
     crash_logs: CrashLogs,
     /// Our volume is lowered for Conversation Awareness.
     ducked: bool,
+    mic: Mic,
 }
 
 impl Session {
@@ -317,6 +345,7 @@ impl Session {
             told: None,
             crash_logs: CrashLogs::Quiet,
             ducked: false,
+            mic: Mic::Stopped,
         }
     }
 }
@@ -598,7 +627,12 @@ impl Engine {
             let uarp = session.uarp.hold.filter(|_| {
                 self.uarp_waits() || matches!(session.crash_logs, CrashLogs::Announced)
             });
-            [session.startup.check, stream, claim, uarp]
+            let mic = match session.mic {
+                Mic::Starting { check, .. } => Some(check),
+                Mic::Running { until } => until,
+                Mic::Stopped | Mic::Failed => None,
+            };
+            [session.startup.check, stream, claim, uarp, mic]
         });
         let update = match &self.update {
             Some(Update::Running(updater)) => updater.next_wake(),
@@ -628,8 +662,10 @@ impl Engine {
         let update = self.with_updater(|updater| updater.tick(now));
         let uarp = self.settle_uarp(now);
         let crash_logs = self.ask_crash_logs(now);
+        let mic = self.check_mic(now);
         startup
             .into_iter()
+            .chain(mic)
             .chain(claim)
             .chain(stream)
             .chain(redial)
@@ -862,6 +898,11 @@ impl Engine {
                 self.primary_changes(now)
             }
             Packet::Uarp(message) => self.uarp_received(&message, now),
+            Packet::Uplink(Uplink::Audio(units)) => self.mic_audio(units),
+            Packet::Uplink(Uplink::Control(body)) => {
+                tracing::debug!(body = ?crate::aacp::HexDump(&body), "mic: the pods' answer");
+                Vec::new()
+            }
             Packet::DeviceInformation(_) => self.identify(),
             Packet::ConversationAwareness(level) => self.conversation(level),
             Packet::CrashLog(log) => self.crash_log(log),
@@ -889,9 +930,11 @@ impl Engine {
         let handoff = self.notify_peers(now);
         let uarp = self.settle_uarp(now);
         let crash_logs = self.ask_crash_logs(now);
+        let mic = self.check_mic(now);
         learned
             .into_iter()
             .chain(reaction)
+            .chain(mic)
             .chain(handoff)
             .chain(uarp)
             .chain(crash_logs)
@@ -974,6 +1017,81 @@ impl Engine {
             | (LocalAudio::Media, LocalAudio::Media) => Vec::new(),
             (_, LocalAudio::Call) => self.call_started(now),
             (LocalAudio::Silent, LocalAudio::Media) => self.media_started(now),
+        }
+    }
+
+    /// Whether a program records from the pods' microphone. Started once
+    /// the session answers; kept [`MIC_LINGER`] past the last recorder, so
+    /// recordings close together share a start.
+    pub fn record(&mut self, recording: bool, now: Instant) -> Vec<Effect> {
+        self.recording = recording;
+        self.check_mic(now)
+    }
+
+    /// Start, start again or stop the uplink, as due.
+    fn check_mic(&mut self, now: Instant) -> Vec<Effect> {
+        let recording = self.recording;
+        let streaming = self.streaming_here();
+        let Some(session) = self.session_mut() else {
+            return Vec::new();
+        };
+        let answering = matches!(session.startup.phase, Phase::Answering);
+        let start = |tries| {
+            tracing::info!(tries, "mic: starting the uplink");
+            let check = now + MIC_START_WAIT;
+            (Mic::Starting { tries, check }, vec![uplink::start()])
+        };
+        let (mic, frames) = match session.mic {
+            Mic::Stopped if recording && answering => start(1),
+            Mic::Starting { .. } if !recording => (Mic::Stopped, vec![uplink::stop()]),
+            Mic::Starting { tries, check } if check <= now && tries >= MIC_START_TRIES => {
+                tracing::warn!("mic: the pods never sent audio");
+                (Mic::Failed, vec![uplink::stop()])
+            }
+            Mic::Starting { tries, check } if check <= now => start(tries + 1),
+            Mic::Running { until: None } if !recording => {
+                let until = Some(now + MIC_LINGER);
+                (Mic::Running { until }, Vec::new())
+            }
+            Mic::Running { until: Some(_) } if recording => {
+                (Mic::Running { until: None }, Vec::new())
+            }
+            Mic::Running { until: Some(until) } if until <= now => {
+                tracing::info!("mic: stopping the uplink");
+                (Mic::Stopped, vec![uplink::stop()])
+            }
+            Mic::Failed if !recording => (Mic::Stopped, Vec::new()),
+            mic => (mic, Vec::new()),
+        };
+        let stopped = matches!(session.mic, Mic::Running { .. }) && matches!(mic, Mic::Stopped);
+        session.mic = mic;
+        // The uplink's end can break the A2DP stream: start it anew.
+        let restart = (stopped && streaming).then_some(Effect::RestartStream);
+        frames
+            .into_iter()
+            .map(Effect::Send)
+            .chain(restart)
+            .collect()
+    }
+
+    /// The pods' microphone audio: the uplink runs. Unasked (after a stop,
+    /// or another session's), it's dropped.
+    fn mic_audio(&mut self, units: Vec<uplink::Unit>) -> Vec<Effect> {
+        let recording = self.recording;
+        let Some(session) = self.session_mut() else {
+            return Vec::new();
+        };
+        match session.mic {
+            Mic::Starting { tries, .. } => {
+                tracing::info!(tries, "mic: audio comes");
+                session.mic = Mic::Running { until: None };
+            }
+            Mic::Running { .. } => {}
+            Mic::Stopped | Mic::Failed => return Vec::new(),
+        }
+        match recording {
+            true => vec![Effect::Mic(units)],
+            false => Vec::new(),
         }
     }
 
@@ -2087,6 +2205,69 @@ mod tests {
         .take(30)
         .any(|fx| fx.contains(&Effect::RestartStream));
         assert!(!restarted);
+    }
+
+    /// A session past its startup, for the microphone.
+    fn answering() -> Engine {
+        use crate::aacp::{BatteryComponent, ChargingStatus};
+        let mut e = engine();
+        e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), now());
+        e.handle(
+            battery(BatteryComponent::Left, ChargingStatus::NotCharging),
+            now(),
+        );
+        feed(&mut e, CONNECTED_DEVICES);
+        e
+    }
+
+    fn mic_frame(stamp: u32) -> Packet {
+        Packet::Uplink(Uplink::Audio(vec![uplink::Unit {
+            stamp,
+            data: vec![0, 0],
+        }]))
+    }
+
+    #[test]
+    fn recording_starts_the_uplink_and_its_end_stops_it_later() {
+        let mut e = answering();
+        assert_eq!(e.record(true, now()), [Effect::Send(uplink::start())]);
+        assert!(matches!(
+            e.handle(mic_frame(0), now())[..],
+            [Effect::Mic(_)]
+        ));
+        assert!(e.record(false, now()).is_empty(), "lingers");
+        assert!(e.handle(mic_frame(180), now()).is_empty(), "nobody records");
+        assert!(e.record(true, now()).is_empty(), "still running");
+        e.record(false, now());
+        let stop = e.tick(now() + MIC_LINGER);
+        assert_eq!(stop, [Effect::Send(uplink::stop())]);
+        assert!(e.handle(mic_frame(360), now()).is_empty(), "a late frame");
+    }
+
+    #[test]
+    fn an_unanswered_start_is_sent_a_few_times() {
+        let mut e = answering();
+        e.record(true, now());
+        let starts = (1..=10)
+            .map(|n| e.tick(now() + MIC_START_WAIT * n))
+            .filter(|fx| fx.contains(&Effect::Send(uplink::start())))
+            .count();
+        assert_eq!(starts, usize::from(MIC_START_TRIES) - 1);
+        e.record(false, now());
+        assert_eq!(e.record(true, now()), [Effect::Send(uplink::start())]);
+    }
+
+    #[test]
+    fn a_stopped_uplink_restarts_a_stream_playing_here() {
+        let mut e = answering();
+        e.take(now());
+        feed(&mut e, &set_ownership(true));
+        e.handle(source(mac(LOCAL), Activity::MEDIA), now());
+        e.record(true, now());
+        e.handle(mic_frame(0), now());
+        e.record(false, now());
+        let fx = e.tick(now() + MIC_LINGER);
+        assert_eq!(fx, [Effect::Send(uplink::stop()), Effect::RestartStream]);
     }
 
     #[test]

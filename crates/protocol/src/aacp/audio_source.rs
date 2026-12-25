@@ -8,12 +8,14 @@ pub const OPCODE: u16 = 0x0E;
 bitflags::bitflags! {
     /// What's playing, over all hosts: the pods keep one mask, set and
     /// cleared as each host's audio starts and stops (docs/ownership.md):
-    /// a call is any SCO link, media A2DP. Other bits are stream kinds not
-    /// identified yet.
+    /// a call is any SCO link, media A2DP, the microphone its uplink over
+    /// AACP ([`super::uplink`]; superultrainc/pods reads `22` as running).
+    /// Other bits are stream kinds not identified yet.
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Activity: u8 {
         const CALL = 0x01;
         const MEDIA = 0x02;
+        const MIC = 0x20;
         const _ = !0;
     }
 }

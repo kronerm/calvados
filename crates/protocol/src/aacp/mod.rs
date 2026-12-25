@@ -15,6 +15,7 @@ pub mod frame;
 pub mod proximity_keys;
 pub mod smart_routing;
 pub mod stem_press;
+pub mod uplink;
 
 use nom::{IResult, Parser as _, combinator::map};
 
@@ -31,6 +32,7 @@ pub use eq_data::EqData;
 pub use proximity_keys::{KeyType, ProximityKey};
 pub use smart_routing::{Routing, RoutingResponse};
 pub use stem_press::{StemPress, StemPressType};
+pub use uplink::Uplink;
 
 /// nom parser for a `TryFromPrimitive` byte enum; fails on unknown bytes.
 pub(crate) fn byte<T: TryFrom<u8>>(input: &[u8]) -> IResult<&[u8], T> {
@@ -87,6 +89,8 @@ pub enum Packet {
     ProximityKeys(Vec<proximity_keys::ProximityKey>),
     RoutingResponse(RoutingResponse),
     StemPress(StemPress),
+    /// The microphone uplink (opcode 0x58).
+    Uplink(Uplink),
     /// One UARP message (opcode 0x4F; [`crate::uarp`]).
     Uarp(Vec<u8>),
     Opaque(Opaque),
@@ -199,6 +203,7 @@ impl Packet {
             stem_press::OPCODE => map(stem_press::parse, Self::StemPress).parse(body),
             crash_log::OPCODE => map(crash_log::parse, Self::CrashLog).parse(body),
             crate::uarp::OPCODE => map(crate::uarp::parse_frame, Self::Uarp).parse(body),
+            uplink::OPCODE => map(uplink::parse, Self::Uplink).parse(body),
             _ => Err(nom::Err::Error(nom::error::Error::new(
                 body,
                 nom::error::ErrorKind::Switch,

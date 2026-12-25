@@ -55,6 +55,26 @@ emits `Effect::Duck` once while media plays here, `Effect::Unduck` on
 pods' output node to 40 % of its volume with `wpctl` (AVRCP absolute
 volume); Android fades the music stream to 40 % in 50 ms steps.
 
+## The microphone over AACP (Linux, untested on the pods)
+
+From LibrePods' pull request 655 and superultrainc/pods (MIT), not from
+our own captures yet. Opcode 0x58 carries the microphone next to A2DP, so
+recording needs no headset profile:
+
+- out, `[00 00] [len 2 LE]` + body: start `00 01 82 00 00 00 04 96 00`
+  (not understood), stop `03 01`;
+- in, `[01 00]` + 14 bytes nobody reads + units `[stamp 4 LE] [len 1]` +
+  one ER AAC-ELD access unit each (`AudioSpecificConfig` `f8 e6 30 00`:
+  mono, 480 samples, declared 48 kHz but one per 7.5 ms, so 64 kHz), four
+  units every 30 ms, stamps 180 apart;
+- running shows as bit 0x20 of `AudioSource`'s activity (pods reads `22`
+  running, `02` stopped) and in 0x55 (`01 01 00 32` / `01 01 00 19`).
+
+pods found that the uplink's end can break the A2DP stream (it suspends
+and resumes the sink after a stop) and that a start can go unanswered
+(up to 0.6 s to answer; three tries). Its second path, Opus dictation
+over ATT on PSM 0x1F ("DoAP"), isn't built here.
+
 ## Not built (yet)
 
 - Raw ATT on PSM 0x1F (R; Linux maybe through BlueZ's GATT, untried). The

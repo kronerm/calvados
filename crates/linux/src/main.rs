@@ -7,6 +7,7 @@ mod cli;
 mod dbus;
 mod firmware;
 mod hci;
+mod mic;
 mod mpris;
 mod pipewire;
 mod presence;
@@ -19,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
 use protocol::MacAddress;
-use protocol::aacp::{Cycle, NoiseControlMode, Packet};
+use protocol::aacp::{Cycle, NoiseControlMode, Packet, Uplink};
 use protocol::connection::AIRPODS_PSM;
 use protocol::engine::{Effect, Engine, LocalAudio};
 use protocol::firmware::Release;
@@ -57,6 +58,8 @@ struct Daemon {
     media: Option<mpris::Media>,
     /// The pods' PipeWire profile: `off` unless we hold the audio.
     audio: pipewire::Audio,
+    /// The pods' microphone as a source.
+    mic: mic::Mic,
 }
 
 /// What the D-Bus object and the presence monitor tell the loop.
@@ -149,6 +152,7 @@ async fn daemon() -> anyhow::Result<()> {
         status: watch::Sender::new(Status::of(&engine, None)),
         media,
         audio,
+        mic: mic::Mic::spawn(),
     });
     // Also the single-instance guard: two daemons would fight over AACP.
     let _dbus = dbus::serve(daemon.clone())
@@ -235,6 +239,7 @@ impl<'a> Aacp<'a> {
             Self::Attaching(_) => tracing::info!("attaching failed: {reason:#}"),
             Self::Up(_) => {
                 tracing::info!("AACP connection ended: {reason:#}");
+                daemon.mic.down();
                 engine.disconnected(Instant::now());
             }
         }
@@ -247,6 +252,7 @@ impl<'a> Aacp<'a> {
 async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedReceiver<Input>) {
     let mut aacp = Aacp::attach(daemon, Duration::ZERO);
     let mut playback = daemon.media.as_ref().map(mpris::Media::playback);
+    let mut recording = daemon.mic.recording();
     let mut catalog = firmware::Catalog::new();
     loop {
         let model = engine.state().firmware.model.as_deref();
@@ -260,12 +266,19 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
         let wake = engine.next_wake().map(tokio::time::Instant::from_std);
         let effects = tokio::select! {
             arrived = aacp.next() => match arrived {
-                Ok(Arrived::Attached(pods)) => engine.connected(pods, Instant::now()),
+                Ok(Arrived::Attached(pods)) => {
+                    daemon.mic.up();
+                    engine.connected(pods, Instant::now())
+                }
                 Ok(Arrived::Packets(packets)) => {
                     let now = Instant::now();
                     packets
                         .into_iter()
-                        .inspect(|packet| tracing::debug!(?packet, "rx"))
+                        .inspect(|packet| match packet {
+                            // 33 a second.
+                            Packet::Uplink(Uplink::Audio(_)) => {}
+                            packet => tracing::debug!(?packet, "rx"),
+                        })
                         .flat_map(|packet| engine.handle(packet, now))
                         .collect()
                 }
@@ -324,6 +337,11 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                 Input::Rename(name) => engine.rename(&name),
                 Input::Package(package) => engine.package(package, Instant::now()),
             },
+            Ok(()) = recording.changed() => {
+                let recording = *recording.borrow_and_update();
+                tracing::info!(recording, "mic: the source's recorders");
+                engine.record(recording, Instant::now())
+            }
             Some(playing) = playback_change(&mut playback) => {
                 let audio = match playing {
                     true => LocalAudio::Media,
@@ -402,6 +420,7 @@ async fn perform(daemon: &Daemon, session: Option<&Session>, effect: Effect) -> 
         Effect::LearnedKey { pods, kind, key } => presence::save_key(pods, kind, key),
         Effect::Pause => daemon.media.iter().for_each(mpris::Media::pause),
         Effect::Resume => daemon.media.iter().for_each(mpris::Media::resume),
+        Effect::Mic(units) => daemon.mic.audio(units),
         Effect::CrashLog { pods, bud, data } => state::save_crash_log(pods, bud, &data),
         Effect::Duck | Effect::Unduck => pods
             .into_iter()

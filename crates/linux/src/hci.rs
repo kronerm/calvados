@@ -189,6 +189,8 @@ fn log(note: &Note) {
             "hci: avrcp"
         ),
         Note::MediaFlowing { dir } => tracing::debug!(%dir, "hci: a2dp media flowing"),
+        // The microphone's audio, 33 frames a second: not logged.
+        Note::Aacp { frame, .. } if frame.starts_with(&[4, 0, 4, 0, 0x58, 0, 1, 0]) => {}
         Note::Aacp { dir, frame } => tracing::debug!(%dir, hex = ?HexDump(frame), "hci: aacp"),
         Note::Channel { psm, by, change } => match change {
             Change::Opened => tracing::debug!(psm = %Psm(*psm), %by, "hci: l2cap channel opened"),
