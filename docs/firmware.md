@@ -107,6 +107,24 @@ between the two ZIPs of the same build gives 17 identical pairs out of
 differ. On the A3122 the `rkosftab` magic at +0x20 is present in
 `ROSE` and absent in `STFW`.
 
+The three `FirmwareVersion` fields (Major, Minor, Release) in
+`Info.plist` → `MobileAssetProperties` don't always give the version
+in the SuperBinary header.
+
+| Asset | Build | Major | Minor | Release | SuperBinary |
+|---|---|---:|---:|---:|---|
+| A3064 | 8B34 | 8 | 1 | 34 | 8.1.34 |
+| A3064 | 9A348 | 90 | 3431000025000000 | 6807 | 9.0.348 |
+| A3064 | 9B47 | 91 | 3431000029700000 | 0 | 9.1.47 |
+| A3122 | 9A348 | 9 | 0 | 348 | 9.0.348 |
+| A3122 | 9B47 | 9 | 1 | 47 | 9.1.47 |
+
+For A3064 on 9B47 the catalog has the same three fields as the ZIP.
+The buds report `91.3431046004000000.29` over AACP `0x1D`. The last
+two components match `SourceVersion` and `BuildVersion` in the bundle's
+`version.plist`. Using the catalog's Minor and Release would miss a
+pair already on that build.
+
 **Repeated tags.** The directory can have several entries with the
 same tag. Each of the five images above has two `TMAP` payloads. The
 first is for A3122, the second for A3064. The maps are NSKeyedArchiver
