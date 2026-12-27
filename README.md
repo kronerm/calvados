@@ -34,16 +34,20 @@ are a tap away.
 | | Minimum | Tested with |
 |---|---|---|
 | AirPods | AirPods Pro 2 (other AACP AirPods may work) | AirPods Pro 2 (USB-C) |
-| Android | 12, with an Xposed framework on libxposed API 101 ([Vector] 2.1+) | 16 and 17 (Pixel 9) |
-| BlueZ | 5.60 | 5.87 |
-| PipeWire | 1.4 | 1.6.8 |
-| Noctalia (optional) | 5.4 | 5.4.1 |
+| Android | 12, with an Xposed framework on libxposed API 101 ([Vector] 2.1+) | 16 and 17 (Pixel 9), Vector 2.2 |
+| BlueZ | 5.60 | 5.88 |
+| PipeWire | 1.4 | 1.6.12 |
+| Noctalia (optional) | 5.4 | 5.8.0 |
+
+What works on which AirPods and hosts, feature by feature, is tracked in
+the [compatibility issue]; reports from other setups are welcome there.
 
 AirPods keep a second device connected only if it identifies as an Apple
 device: on Android the Xposed module does that, on Linux a line in BlueZ's
 config (below). Calvados itself needs no root.
 
 [Vector]: https://github.com/JingMatrix/Vector
+[compatibility issue]: https://github.com/kronerm/calvados/issues/8
 
 ## Getting it
 
