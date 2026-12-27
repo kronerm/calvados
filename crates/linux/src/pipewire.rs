@@ -439,6 +439,10 @@ fn run(
                     let mut state = state.borrow_mut();
                     state.cards.remove(&id);
                     state.outputs.remove(&id);
+                    // PipeWire can reuse this id for an unrelated output.
+                    if state.ducked.is_some_and(|(node, _)| node == id) {
+                        state.ducked = None;
+                    }
                     state.clients.remove(&id);
                     if state.streams.remove(&id).is_some() {
                         state.publish_streams();
