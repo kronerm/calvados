@@ -1080,8 +1080,6 @@ README's credits when work from elsewhere is used.
   there now. Open: how to end an uplink the pods kept from an earlier
   session, short of disconnecting (see `aacp/uplink.rs` above); whether A2DP started under a running
   uplink plays at all, and what a stop does to a playing stream.
-- Untested on the laptop: "Take over" (Dec 21; `calvados take` with the
-  phone playing, then a game's sound).
 - Untested on the devices: the panel at 400 px, More's headings on both
   UIs (the notification's page height), the adaptive level as 0/50/100,
   `News::Name`.
