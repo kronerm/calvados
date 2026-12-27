@@ -77,6 +77,44 @@ case: [sibling-and-case.md](sibling-and-case.md), [case.md](case.md).
   at 12:10: the next session's query read 9.1.47 (0x1D
   `91.3431046004000000.29`), `Done`.
 
+### AirPods Pro 3 case via the primary bud (observed Dec 10, 2026)
+
+On CachyOS the A3064 primary already ran 9B47. Its AACP device information
+reported `91.3431046004000000.29` while the A3122 case still reported
+`8.1.34.0` on the downstream UARP endpoint. Both buds were docked. USB-C
+supplied power and the firmware travelled over Bluetooth.
+
+- **Discovery.** With the primary link still up at lid close, the bud
+  announced downstream ID 1. The primary used UARP 6. The case answered
+  version discovery with `00 00 00 05` (status 0, version 5) and used 5
+  through Apply. Query information tag 5 on the downstream endpoint for
+  the case's running version. [A second pair on WSL2][wsl-case] also
+  reported the case version through an A3064 during an earbud update.
+- **Offers in both directions.** The primary and case each offered
+  `MTIC` with asset ID 1. In one exchange the host offered the image as
+  message 5 while the case offered metrics as message 4. Both `0x0d`
+  acknowledgements had message ID 6. Each echoed the other side's
+  30-byte descriptor. Match it within the endpoint and direction.
+- **Reads.** In two 9B47 transfers the case requested `BAPP`, `NERF`,
+  `ROSE` and `STFW`. Within each payload a full 4096-byte window took
+  19 reads of 206 bytes and one of 182. The first `ROSE` request was
+  for 206 bytes at offset 15,758,161 in the SuperBinary. The case
+  offered a 704-byte `IM4M` only after reading all 896,868 bytes of
+  `ROSE`. These sizes and offsets describe this build.
+- **Staging and activation.** After one transfer the case reported
+  the image staged. A fresh connection still read `8.1.34.0`. On the
+  next transfer the host acknowledged staging and sent Apply Staged
+  Assets (`0x0a`) on the same relay. The case replied with status 0
+  and flags 1. After 30 minutes with the lid closed a new connection
+  read `9.1.47.0` from case tag 5, `0.0.0.0` from tag 6 and error 0/0
+  from tag 8.
+
+The WSL2 observation covers a version read only. The two transfers were
+on one case with external power. Reads on battery alone don't establish
+whether an update works on battery.
+
+[wsl-case]: https://github.com/kronerm/calvados/pull/2#issuecomment-8102220850
+
 ## Calvados (controller side)
 
 `protocol::{uarp, superbinary, update}` and the engine (AGENTS.md has the
