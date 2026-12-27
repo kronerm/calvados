@@ -2,13 +2,15 @@
 
     python3 -I extract.py firmware.uarp OUTDIR
 
-Writes OUTDIR/<payload tag>/payload.bin and, for firmware tables (FTAB,
-R1FW, STFC, STFW), OUTDIR/<payload tag>/<entry tag>.bin. Formats:
-docs/firmware.md.
+Writes OUTDIR/<tag>/payload.bin and, for rkosftab payloads, the entries
+alongside it as <entry tag>.bin. For repeated tags, earlier payloads go
+in <tag>.1, <tag>.2, ... in directory order. The last keeps the original
+path. Formats: docs/firmware.md.
 """
 import os
 import struct
 import sys
+from collections import Counter
 
 FTAB_MAGIC = b"rkosftab"
 
@@ -20,6 +22,8 @@ def payloads(blob):
     at = first
     while at < first + total:
         length, tag = struct.unpack_from(">I4s", blob, at)
+        if length < 40 or length > first + total - at:
+            raise ValueError(f"invalid payload header length {length} at {at}")
         offset, size = struct.unpack_from(">2I", blob, at + 32)
         yield tag.decode("ascii", "replace"), blob[offset:offset + size]
         at += length
@@ -38,8 +42,14 @@ def entries(table):
 
 
 def main(uarp, out):
-    for tag, data in payloads(open(uarp, "rb").read()):
-        folder = os.path.join(out, tag)
+    with open(uarp, "rb") as image:
+        directory = list(payloads(memoryview(image.read())))
+    counts = Counter(tag for tag, _ in directory)
+    seen = Counter()
+    for tag, data in directory:
+        seen[tag] += 1
+        name = tag if seen[tag] == counts[tag] else f"{tag}.{seen[tag]}"
+        folder = os.path.join(out, name)
         os.makedirs(folder, exist_ok=True)
         open(os.path.join(folder, "payload.bin"), "wb").write(data)
         parts = [(t, d) for t, d in entries(data) if d]
