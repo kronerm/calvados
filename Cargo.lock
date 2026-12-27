@@ -1361,6 +1361,7 @@ version = "0.1.0"
 dependencies = [
  "aes",
  "bitflags",
+ "deranged",
  "eui48",
  "hex",
  "humantime",

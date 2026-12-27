@@ -24,10 +24,14 @@ pub enum ChargingStatus {
     Disconnected = 0x04,
 }
 
+/// A battery level in percent.
+pub type Level = deranged::RangedU8<0, 100>;
+
 #[derive(Debug, Clone, Copy)]
 pub struct BatteryInfo {
     pub component: BatteryComponent,
-    pub level: u8,
+    /// `None` out of range: `0xFF` came for a charging bud (Pro 3, 9B47).
+    pub level: Option<Level>,
     /// `None` for an unrecognised status byte.
     pub status: Option<ChargingStatus>,
 }
@@ -37,7 +41,7 @@ impl BatteryInfo {
     pub(crate) fn new(component: BatteryComponent, level: u8, status: ChargingStatus) -> Self {
         Self {
             component,
-            level,
+            level: level.try_into().ok(),
             status: Some(status),
         }
     }
@@ -49,7 +53,7 @@ fn entry(input: &[u8]) -> IResult<&[u8], Option<BatteryInfo>> {
         .map(|(component, _, level, status, _)| {
             Some(BatteryInfo {
                 component: component.try_into().ok()?,
-                level,
+                level: level.try_into().ok(),
                 status: status.try_into().ok(),
             })
         })

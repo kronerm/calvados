@@ -973,7 +973,12 @@ from:
   first.
 - A `Disconnected` battery component keeps its last level, shown as `(60%)`;
   the case reports `Disconnected` (level 0 or 255) over AACP whenever no bud
-  is inside it.
+  is inside it. A level is 0-100 by its type (`aacp::Level`, `deranged`),
+  else `None`: AirPods Pro 3 on 9B47 once sent 255 for a charging bud, the
+  secondary, between two reports of 100 (PR #4), while a lost bud comes as
+  `Disconnected`. Such a report keeps the last level under the status it
+  gives (`state::Reading`); never on the Pro 2 in 12 555 reports (Oct 25 -
+  Dec 27).
 - The BLE advertisement is used to notice the pods nearby (Linux
   `presence.rs`, Android `bluetooth.rs`) and, on Linux, for the case's
   level (`ble::case_level`); not for sides or ears (`PrimaryBud` covers

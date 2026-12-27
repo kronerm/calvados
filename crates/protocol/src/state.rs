@@ -3,8 +3,8 @@
 use crate::MacAddress;
 use crate::aacp::{
     AudioSource, BatteryComponent, BatteryInfo, Bud, ChargingStatus, ControlCommand, ControlId,
-    Cycle, DeviceConnectionStatus, DeviceRole, EarDetection, EarStatus, NoiseControlMode, Packet,
-    Routing, RoutingResponse,
+    Cycle, DeviceConnectionStatus, DeviceRole, EarDetection, EarStatus, Level, NoiseControlMode,
+    Packet, Routing, RoutingResponse,
 };
 use crate::firmware::Firmware;
 use crate::news::News;
@@ -69,9 +69,17 @@ struct WornNoiseModes {
 /// Latest reading per component; `None` when unknown or absent.
 #[derive(Debug, Clone, Default)]
 pub struct Battery {
-    pub left: Option<BatteryInfo>,
-    pub right: Option<BatteryInfo>,
-    pub case: Option<BatteryInfo>,
+    pub left: Option<Reading>,
+    pub right: Option<Reading>,
+    pub case: Option<Reading>,
+}
+
+/// A component's last level, with the status the pods last gave it.
+#[derive(Debug, Clone, Copy)]
+pub struct Reading {
+    pub level: Level,
+    /// `None` for an unrecognised status byte.
+    pub status: Option<ChargingStatus>,
 }
 
 impl DeviceState {
@@ -80,10 +88,10 @@ impl DeviceState {
     /// until the pods report it, which after a reconnect can take ~20 s (the
     /// settings half of the burst is held back). Routing state starts empty.
     pub fn carried_over(&self) -> Self {
-        let last_known = |info: Option<BatteryInfo>| {
-            info.map(|info| BatteryInfo {
+        let last_known = |reading: Option<Reading>| {
+            reading.map(|reading| Reading {
                 status: Some(ChargingStatus::Disconnected),
-                ..info
+                ..reading
             })
         };
         Self {
@@ -106,16 +114,12 @@ impl DeviceState {
     /// The case's level from the pods' BLE advertisement: the level only,
     /// the status as the pods report it (last known while no bud is inside,
     /// which is when the advertisement knows better).
-    pub fn advertised_case_level(&mut self, level: u8) {
+    pub fn advertised_case_level(&mut self, level: Level) {
         let status = self
             .battery
             .case
             .map_or(Some(ChargingStatus::Disconnected), |case| case.status);
-        self.battery.case = Some(BatteryInfo {
-            component: BatteryComponent::Case,
-            level,
-            status,
-        });
+        self.battery.case = Some(Reading { level, status });
     }
 
     /// Both buds put away: each in the case, or gone without a live battery
@@ -124,10 +128,10 @@ impl DeviceState {
     /// range), also while a bud just taken out hasn't reported its ear yet.
     /// Unknown ears count as stowed.
     pub fn is_stowed(&self) -> bool {
-        let gone = |info: Option<BatteryInfo>| {
-            info.is_none_or(|info| {
+        let gone = |reading: Option<Reading>| {
+            reading.is_none_or(|reading| {
                 matches!(
-                    info.status,
+                    reading.status,
                     Some(ChargingStatus::Disconnected | ChargingStatus::Charging)
                 )
             })
@@ -266,15 +270,17 @@ impl DeviceState {
         };
         // A bud gone quiet (asleep in the closed case, out of range) keeps
         // its level as last known; a live report revives it.
-        let follow = |ear, info: &mut Option<BatteryInfo>| {
-            let Some(info) = info.as_mut() else {
+        let follow = |ear, reading: &mut Option<Reading>| {
+            let Some(reading) = reading.as_mut() else {
                 return;
             };
-            match (ear, info.status) {
+            match (ear, reading.status) {
                 (EarStatus::InEar | EarStatus::NotInEar, Some(ChargingStatus::Charging)) => {
-                    info.status = Some(ChargingStatus::Discharging);
+                    reading.status = Some(ChargingStatus::Discharging);
                 }
-                (EarStatus::Disconnected, _) => info.status = Some(ChargingStatus::Disconnected),
+                (EarStatus::Disconnected, _) => {
+                    reading.status = Some(ChargingStatus::Disconnected);
+                }
                 _ => {}
             }
         };
@@ -339,13 +345,14 @@ impl Battery {
             BatteryComponent::Case => &mut self.case,
         };
         // A disconnected component reports a bogus 0% (the case, whenever no
-        // bud is inside); keep the last real level, marked disconnected.
-        *slot = match (info.status, *slot) {
-            (Some(ChargingStatus::Disconnected), last) => last.map(|last| BatteryInfo {
-                status: info.status,
-                ..last
-            }),
-            _ => Some(info),
+        // bud is inside), a charging bud once no level: keep the last real
+        // one, under the status reported.
+        let status = info.status;
+        *slot = match (status, info.level) {
+            (Some(ChargingStatus::Disconnected), _) | (_, None) => {
+                slot.map(|last| Reading { status, ..last })
+            }
+            (_, Some(level)) => Some(Reading { level, status }),
         };
     }
 
@@ -411,6 +418,22 @@ mod tests {
         assert_eq!(summary(&state.battery), "L 80%+ R 75% Case 60%");
         state.apply(&case(0, ChargingStatus::Disconnected));
         assert_eq!(summary(&state.battery), "L 80%+ R 75% Case (60%)");
+    }
+
+    #[test]
+    fn a_level_out_of_range_keeps_the_last_one() {
+        // Captured from AirPods Pro 3 on 9B47 (PR #4): the right bud, in
+        // the case, between two reports of 100.
+        let report = |right| {
+            let frame = format!("0400040004000304016401010201{right}01010801640101");
+            Packet::parse(&hex::decode(frame).unwrap()).unwrap()
+        };
+        let mut state = DeviceState::default();
+        state.apply(&report("ff"));
+        assert_eq!(summary(&state.battery), "L 100%+ Case 100%+");
+        state.apply(&report("48"));
+        state.apply(&report("ff"));
+        assert_eq!(summary(&state.battery), "L 100%+ R 72%+ Case 100%+");
     }
 
     #[test]

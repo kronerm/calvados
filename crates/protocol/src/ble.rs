@@ -7,6 +7,7 @@ use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
 use num_enum::IntoPrimitive;
 
 use crate::MacAddress;
+use crate::aacp::Level;
 
 /// Apple's Bluetooth company identifier.
 pub const APPLE_COMPANY_ID: u16 = 0x004C;
@@ -139,15 +140,14 @@ pub fn identify(
 /// bytes, AES-128 decrypted with the encryption key): byte 3, the top bit
 /// charging. `None` when unknown (`0xFF` or `0xFF & 0x7F` while charging,
 /// LibrePods).
-pub fn case_level(advertisement: &[u8], encryption_key: &[u8; 16]) -> Option<u8> {
+pub fn case_level(advertisement: &[u8], encryption_key: &[u8; 16]) -> Option<Level> {
     let start = advertisement.len().checked_sub(16)?;
     if advertisement.first() != Some(&PROXIMITY_PAIRING) || start < usize::from(Field::Lid) {
         return None;
     }
     let mut block = <[u8; 16]>::try_from(&advertisement[start..]).ok()?.into();
     Aes128::new(&(*encryption_key).into()).decrypt_block(&mut block);
-    let level = block[3] & 0x7F;
-    (level <= 100).then_some(level)
+    (block[3] & 0x7F).try_into().ok()
 }
 
 /// Whether `address` (display order) is a resolvable private address made
@@ -181,10 +181,10 @@ mod tests {
             plain[3] = case;
             [&[PROXIMITY_PAIRING; 1][..], &[0u8; 8], &encrypt(plain)].concat()
         };
-        assert_eq!(case_level(&advertisement(59), &key), Some(59));
+        assert_eq!(case_level(&advertisement(59), &key), Level::new(59));
         assert_eq!(
             case_level(&advertisement(0x80 | 42), &key),
-            Some(42),
+            Level::new(42),
             "charging"
         );
         assert_eq!(case_level(&advertisement(0xFF), &key), None);

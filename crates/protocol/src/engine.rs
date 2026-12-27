@@ -2659,7 +2659,7 @@ mod tests {
             "connected"
         );
         let case = e.state().battery.case.unwrap();
-        assert_eq!(case.level, 57);
+        assert_eq!(case.level.get(), 57);
         assert!(matches!(
             case.status,
             Some(crate::aacp::ChargingStatus::Disconnected)
@@ -2712,7 +2712,7 @@ mod tests {
             Some(crate::aacp::NoiseControlMode::Transparency)
         ));
         let left = state.battery.left.expect("carried over");
-        assert_eq!(left.level, 70);
+        assert_eq!(left.level.get(), 70);
         assert!(!state.battery.is_live(), "last known only");
         assert!(state.hosts.is_none(), "routing starts afresh");
         e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), now());
@@ -2911,7 +2911,7 @@ mod tests {
         e.handle(
             Packet::Battery(vec![crate::aacp::BatteryInfo {
                 component: crate::aacp::BatteryComponent::Left,
-                level: 80,
+                level: 80u8.try_into().ok(),
                 status: None,
             }]),
             now(),

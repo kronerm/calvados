@@ -1,12 +1,10 @@
 //! What the hosts show, shared so the Android notification and Linux's
 //! `calvados watch` read the same: `L 80%👂 · R 🪫9%⚡ · Case 60%`.
 
-use crate::aacp::{
-    BatteryInfo, Bud, ChargingStatus, Cycle, EarStatus, ListeningModes, NoiseControlMode,
-};
+use crate::aacp::{Bud, ChargingStatus, Cycle, EarStatus, ListeningModes, NoiseControlMode};
 use crate::engine::Ownership;
 use crate::firmware::{Firmware, Version};
-use crate::state::{DeviceState, PeerUpdate};
+use crate::state::{DeviceState, PeerUpdate, Reading};
 use crate::update::UpdateStatus;
 
 /// Where a bud is, as far as the display goes.
@@ -58,11 +56,11 @@ impl Buds {
     }
 }
 
-fn component(info: BatteryInfo, ear: Option<EarStatus>, primary: bool) -> Component {
+fn component(reading: Reading, ear: Option<EarStatus>, primary: bool) -> Component {
     Component {
-        level: info.level,
-        charging: matches!(info.status, Some(ChargingStatus::Charging)),
-        last_known: matches!(info.status, Some(ChargingStatus::Disconnected)),
+        level: reading.level.into(),
+        charging: matches!(reading.status, Some(ChargingStatus::Charging)),
+        last_known: matches!(reading.status, Some(ChargingStatus::Disconnected)),
         place: match ear {
             Some(EarStatus::InEar) => Some(Place::InEar),
             Some(EarStatus::InCase) => Some(Place::InCase),
@@ -180,7 +178,7 @@ pub fn peer_update(peer: PeerUpdate) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::aacp::{BatteryComponent, Bud, EarDetection, Packet, PrimaryBud};
+    use crate::aacp::{BatteryComponent, BatteryInfo, Bud, EarDetection, Packet, PrimaryBud};
 
     #[test]
     fn buds_are_placed_by_side_with_the_primary_marked() {
