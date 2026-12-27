@@ -86,6 +86,42 @@ The same string is GATT `2A26` and AACP `0x1D` slot 4.
 - `BuildManifest.plist`: Image4, every entry `Personalize = True` (see the
   update path below).
 
+### Pro 3 earbud and case packages
+
+The A3064 (buds) and A3122 (case) ZIPs for 9B47 both name `AirPods3,4`
+and board `b788ap` in the build manifest. Check the top-level
+`Info.plist` instead. Its `CFBundleIdentifier` ends in `.A3064` or
+`.A3122` and identifies the distribution even when the builds match.
+
+| Build | Asset | SHA-256 of Apple's ZIP |
+|---|---|---|
+| 8B34 | A3064 | `6a1d984ed4aedf1b3c3e9821e73f0efeec2a53bc979287024768effba9435fbf` |
+| 9A348 | A3064 | `0705f8a4bfde09f8c8ad5969c9c84eafcf876d6903efd348cf1c54bcf20d8750` |
+| 9A348 | A3122 | `90e345c960d8d324263950f057af46ee77f2094b4452173d23e3f57395dd88c4` |
+| 9B47 | A3064 | `cbfe1a82638fbc9a52f0f054b730bbc158fcf10745a68cb0dc705622ed1e9b2a` |
+| 9B47 | A3122 | `3ad0de779ca60540795e96388d29193ff7963be3f24b832d2cb711b2a5046201` |
+
+On both 9A348 and 9B47, comparing the payloads in directory order
+between the two ZIPs of the same build gives 17 identical pairs out of
+19, including `BAPP`, `NERF`, `ROSE` and `STFW`. Only `CTAB` and `FTAB`
+differ. On the A3122 the `rkosftab` magic at +0x20 is present in
+`ROSE` and absent in `STFW`.
+
+**Repeated tags.** The directory can have several entries with the
+same tag. Each of the five images above has two `TMAP` payloads. The
+first is for A3122, the second for A3064. The maps are NSKeyedArchiver
+plists. Read `AppleModelNumber` in the root dictionary to identify one.
+
+| 9B47 asset | Payloads | Models in `TMAP` order | `CMAP` count |
+|---|---:|---|---:|
+| A2618, A3048, A2968 | 20 | A2700, A2968, A2699 | 2 |
+| A3064, A3122 | 19 | A3122, A3064 | 1 |
+| A3053 | 5 | A3058, A3053 | 1 |
+| A3056 | 17 | A3059, A3056 | 1 |
+| A3532 | 5 | A3058, A3532 | 1 |
+| A3440 | 17 | A3059, A3440 | 1 |
+| A3454 | 3 | A3454 | 0 |
+
 ### Images in `FTAB`
 
 | Tag | Size | What |
