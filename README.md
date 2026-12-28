@@ -109,7 +109,8 @@ cargo app-run        # or: build, install and start it
 ```ini
 # Required: identify as an Apple device.
 DeviceID = bluetooth:004C:0000:0000
-# Optional: connect when the AirPods come out of the case.
+# Optional: connect when the AirPods come out of the case, and show the
+# case's battery while the buds are out of it.
 Experimental = true
 ```
 
