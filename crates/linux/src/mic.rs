@@ -4,8 +4,9 @@
 //! no headset profile. A recorder linking to it is what starts the uplink
 //! ([`Mic::recording`]). On its own thread and main loop.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::io::Cursor;
+use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
@@ -106,22 +107,26 @@ struct Source {
     _listener: StreamListener<Playout>,
     samples: rtrb::Producer<f32>,
     decoder: pods_aac::Decoder,
-    /// The stamp the next unit should carry.
-    expected: Option<u32>,
+    /// The next stamp, cleared on the main loop when a recorder links.
+    expected: Rc<Cell<Option<u32>>>,
     stats: Arc<Stats>,
 }
 
 impl Source {
     fn push(&mut self, units: &[Unit]) {
+        if self.expected.get().is_none() {
+            // The first unit would mix in the previous recording's tail.
+            self.decoder.reset();
+        }
         for unit in units {
             let missing = self
                 .expected
+                .replace(Some(unit.stamp.wrapping_add(STAMP_STEP)))
                 .map_or(0, |expected| unit.stamp.wrapping_sub(expected) / STAMP_STEP);
             if (1..=MAX_GAP).contains(&missing) {
                 self.stats.lost.fetch_add(missing.into(), Ordering::Relaxed);
                 (0..missing).for_each(|_| self.write(&[0.0; SAMPLES_PER_UNIT]));
             }
-            self.expected = Some(unit.stamp.wrapping_add(STAMP_STEP));
             match self.decoder.decode(&unit.data) {
                 Ok(samples) => {
                     let samples: [f32; SAMPLES_PER_UNIT] =
@@ -274,6 +279,8 @@ fn open(
     )?;
     let (producer, consumer) = rtrb::RingBuffer::new(RING);
     let flush = Arc::new(AtomicBool::new(false));
+    let expected = Rc::new(Cell::new(None));
+    let stamp = expected.clone();
     let stats = Arc::new(Stats::default());
     let playout = Playout {
         samples: consumer,
@@ -285,13 +292,20 @@ fn open(
     let told = stats.clone();
     let listener = stream
         .add_local_listener_with_user_data(playout)
-        .state_changed(move |_, _, old, new| {
+        .state_changed(move |stream, _, old, new| {
             tracing::debug!(?old, ?new, "mic: source");
             let streaming = matches!(new, StreamState::Streaming);
             if streaming {
+                stamp.set(None);
                 flush.store(true, Ordering::Relaxed);
             }
             if matches!(old, StreamState::Streaming) {
+                // PipeWire's rate converter also holds a few samples.
+                if matches!(new, StreamState::Paused)
+                    && let Err(e) = stream.flush(false)
+                {
+                    tracing::warn!("mic: flushing the stream: {e}");
+                }
                 let take = |count: &AtomicU64| count.swap(0, Ordering::Relaxed);
                 tracing::info!(
                     dry = take(&told.dry),
@@ -356,7 +370,7 @@ fn open(
         samples: producer,
         decoder: pods_aac::Decoder::with_config(&CONFIG)
             .map_err(|e| anyhow::anyhow!("the AAC decoder: {e}"))?,
-        expected: None,
+        expected,
         stats,
     })
 }
