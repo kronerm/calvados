@@ -75,6 +75,19 @@ impl ExactVersion {
         }
     }
 
+    /// From a build's name: `9B47` is 9.1.47, the letter counting the minor
+    /// from `A`.
+    pub fn of_build(build: &str) -> Option<Self> {
+        let letter = build.find(|c: char| c.is_ascii_uppercase())?;
+        let (major, rest) = build.split_at(letter);
+        let (train, release) = rest.split_at(1);
+        Some(Self {
+            major: digits(major)?,
+            minor: u32::from(train.bytes().next()? - b'A'),
+            release: digits(release)?,
+        })
+    }
+
     /// Major, minor and release as u32 BE, as UARP and `News` carry it.
     pub fn to_be_bytes(self) -> [u8; 12] {
         let words = [self.major, self.minor, self.release].map(u32::to_be_bytes);

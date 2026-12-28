@@ -1,12 +1,14 @@
 //! Apple's firmware catalog: where each model's is, and its current release.
 
-use protocol::firmware::{ExactVersion, Release};
+use protocol::firmware::{ExactVersion, Release, Version};
 
 /// Models of one product: the catalog serves some and refuses others (403),
 /// and the served ones carry the same build. Served first.
 const PRODUCTS: &[&[&str]] = &[
     // AirPods Pro 2 (USB-C): right bud, case, left bud (403).
     &["A3048", "A2968", "A3047"],
+    // AirPods Pro 3's buds: A3063 gets a 403 (PR #2).
+    &["A3064", "A3063"],
 ];
 
 /// The models to ask the catalog for, in order, for pods reporting `model`
@@ -37,18 +39,29 @@ pub fn parse(xml: &[u8]) -> Option<Release> {
         .iter()
         .filter_map(|asset| {
             let asset = asset.as_dictionary()?;
-            let number = |key| asset.get(key)?.as_unsigned_integer()?.try_into().ok();
+            let number = |key| asset.get(key)?.as_unsigned_integer();
             let text = |key| asset.get(key)?.as_string();
+            let build = text("Build")?;
+            let major = number("FirmwareVersionMajor")?;
+            // The Pro 3 buds' catalog has the pods' own form instead (9B47:
+            // major 91, a source version as the minor, release 0): then
+            // the build names the release, if it agrees with that major.
+            let version = match u32::try_from(number("FirmwareVersionMinor")?) {
+                Ok(minor) => ExactVersion {
+                    major: major.try_into().ok()?,
+                    minor,
+                    release: number("FirmwareVersionRelease")?.try_into().ok()?,
+                },
+                Err(_) => ExactVersion::of_build(build).filter(|version| {
+                    Version::of_running(&major.to_string()) == Some(version.major_minor())
+                })?,
+            };
             Some(Release {
                 package: text("__BaseURL")
                     .zip(text("__RelativePath"))
                     .map(|(base, path)| format!("{base}{path}")),
-                version: ExactVersion {
-                    major: number("FirmwareVersionMajor")?,
-                    minor: number("FirmwareVersionMinor")?,
-                    release: number("FirmwareVersionRelease")?,
-                },
-                build: text("Build")?.to_owned(),
+                version,
+                build: build.to_owned(),
                 id: None,
             })
         })
@@ -64,6 +77,7 @@ mod tests {
     #[test]
     fn a_product_asks_its_served_models_first() {
         assert_eq!(models("A3047"), ["A3048", "A2968", "A3047"]);
+        assert_eq!(models("A3063"), ["A3064", "A3063"]);
         assert_eq!(models("A9999"), ["A9999"]);
         assert_eq!(
             url("A3048"),
@@ -123,6 +137,30 @@ mod tests {
         };
         assert!(release.is_newer_than(&reported("71.2256000021000000.6663")));
         assert!(!release.is_newer_than(&reported("90.3431000025000000.6807")));
+        // A3064's (AirPods Pro 3), Dec 2026: the fields used.
+        let pro_3 = |build: &str| {
+            parse(
+                format!(
+                    r#"<plist version="1.0"><dict><key>Assets</key><array><dict>
+                    <key>Build</key><string>{build}</string>
+                    <key>FirmwareVersionMajor</key><integer>91</integer>
+                    <key>FirmwareVersionMinor</key><integer>3431000029700000</integer>
+                    <key>FirmwareVersionRelease</key><integer>0</integer>
+                    </dict></array></dict></plist>"#
+                )
+                .as_bytes(),
+            )
+        };
+        let release = pro_3("9B47").unwrap();
+        assert_eq!(release.to_string(), "9.1.47 (9B47)");
+        assert!(release.is_newer_than(&reported("81.2675000075000000.6589")));
+        assert!(!release.is_newer_than(&reported("91.3431046004000000.29")));
+        assert!(
+            ["9A47", "9B", "B47", "9B+47", "9b47"]
+                .into_iter()
+                .all(|build| pro_3(build).is_none()),
+            "a build that isn't 9.1's"
+        );
         assert!(parse(b"<html>Forbidden</html>").is_none());
         assert!(
             parse(br#"<plist version="1.0"><dict><key>Assets</key><array/></dict></plist>"#)
