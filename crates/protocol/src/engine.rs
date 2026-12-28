@@ -1251,7 +1251,9 @@ impl Engine {
         // rebooted them (every reboot was a take that streamed first).
         let handoff = self.notify_peers(now);
         if handoff.is_empty() {
-            tracing::info!("no other host known yet: the handoff waits for one");
+            if !matches!(self.ownership(), Ownership::Owning(_)) {
+                tracing::info!("no other host known yet: the handoff waits for one");
+            }
             return vec![Effect::RouteAudio];
         }
         // Still the owner for the pods (another host streamed without
@@ -1528,6 +1530,11 @@ impl Engine {
         };
         let peers = self.state.peers_except(local).collect::<Vec<_>>();
         if peers.is_empty() {
+            // Alone: nobody to take it from, so it's ours unasked.
+            if self.state.sole_host() == Some(local) {
+                tracing::info!("the only host: nothing to hand off");
+                self.own();
+            }
             return Vec::new();
         }
         tracing::info!(?peers, "handing the audio off from the other hosts");
@@ -3131,6 +3138,17 @@ mod tests {
             e.handle(ears(NotInEar, InCase), now()),
             [Effect::RouteAudio]
         );
+    }
+
+    #[test]
+    fn a_take_asked_for_while_alone_holds_the_audio_at_once() {
+        // Reported Dec 28 (#8): the only host, buds in the open case,
+        // `calvados take` routed the audio and stayed "claiming" for good.
+        let mut e = engine();
+        feed(&mut e, &only_local_connected());
+        e.handle(ears(InCase, InCase), now());
+        assert_eq!(e.take_audio(now()), [Effect::RouteAudio]);
+        assert!(matches!(e.ownership(), Ownership::Owning(_)));
     }
 
     /// `ConnectedDevices` listing only LOCAL.
