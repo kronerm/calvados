@@ -207,9 +207,12 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   `7.1.21` when exact, else `7.1 (6663)`, else the raw string. The catalog
   side is `firmware-fetch`'s `catalog`: `url`, `models` (a product's models,
   served one first: AirPods Pro 2 USB-C asks A3048, the case A2968, then
-  A3047, which gets a 403; an unknown model only itself) and `parse` (the
-  `plist` crate; the newest of `Assets`: `FirmwareVersionMajor`/`Minor`/
-  `Release`, `Build`).
+  A3047, which gets a 403; the Pro 3's buds A3064, then A3063, a 403 too;
+  an unknown model only itself) and `parse` (the `plist` crate; the newest
+  of `Assets`: `FirmwareVersionMajor`/`Minor`/`Release`, `Build`; the Pro
+  3's entry has the pods' own form there, major 91 and a source version as
+  the minor, so its version is the build's name, `ExactVersion::of_build`:
+  9B47 is 9.1.47).
 - `uarp.rs` — UARP as a controller (docs/uarp.md), carried in AACP as
   opcode 0x4F (`[len 2 LE]` + one whole message, ≤ 1007 bytes, no fragment
   header; `Packet::Uarp`; Apple hosts' route, the pods' transport 0xd).
@@ -883,9 +886,12 @@ a Python tool, since removed (Oct 27, ~8 minutes; docs/uarp.md).
 Rules:
 - never an apply (no 0x0A message exists), never a solicitation; only
   the offer, data responses, rescinds and acks;
-- preconditions (`update::check`): both buds in the case, the release
-  newer than what runs; power is the pods' call (they defer until the case
-  charges);
+- preconditions (`update::check`): a model the update has been done on
+  (`update::supported`: the Pro 2 USB-C's buds; else
+  `Refusal::Unsupported`, and neither UI offers the release, since
+  another model's catalog entry would offer it untried; the Pro 3's is
+  PR #2), both buds in the case, the release newer than what runs; power
+  is the pods' call (they defer until the case charges);
 - no UARP unless settled and the primary isn't changing (see the engine);
 - the watchdog rescinds after 60 s without a request;
 - a drop resumes by re-offering the identical package; a staged image

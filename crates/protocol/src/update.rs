@@ -9,7 +9,7 @@
 use std::fmt;
 use std::time::{Duration, Instant};
 
-use crate::firmware::{ExactVersion, Release};
+use crate::firmware::{ExactVersion, Firmware, Release};
 use crate::state::DeviceState;
 use crate::superbinary::Package;
 use crate::uarp::{MAX_DATA, Message, Processing, Received, Rejection, UNKNOWN_ASSET};
@@ -189,6 +189,8 @@ pub enum Refusal {
     VersionUnknown,
     /// They run it already, or newer (the pods refuse downgrades anyway).
     NotNewer,
+    /// Not a model the update has been done on ([`supported`]).
+    Unsupported,
 }
 
 impl Refusal {
@@ -213,11 +215,19 @@ impl fmt::Display for Refusal {
             Self::NotInCase => "put both AirPods in the case, and keep the lid open",
             Self::VersionUnknown => "the AirPods' firmware version isn't known yet",
             Self::NotNewer => "the AirPods already run this firmware or a newer one",
+            Self::Unsupported => "updating this AirPods model isn't supported yet",
         })
     }
 }
 
 impl std::error::Error for Refusal {}
+
+/// Whether the update has been done on this model from calvados: the buds
+/// of AirPods Pro 2 (USB-C). Another model's catalog entry would offer it
+/// untried (AirPods Pro 3's is PR #2).
+pub fn supported(firmware: &Firmware) -> bool {
+    matches!(firmware.model.as_deref(), Some("A3047" | "A3048"))
+}
 
 /// Whether pods in `state` take `release`: both buds in the open case (an
 /// AACP session reports their ears) and `release` newer than what they run
@@ -226,6 +236,9 @@ impl std::error::Error for Refusal {}
 ///
 /// [`Firmware::older_than`]: crate::firmware::Firmware::older_than
 pub fn check(state: &DeviceState, release: &Release) -> Result<(), Refusal> {
+    if !supported(&state.firmware) {
+        return Err(Refusal::Unsupported);
+    }
     let newer = state
         .firmware
         .older_than(release)
@@ -954,6 +967,7 @@ mod tests {
             50,
             case,
         )]));
+        state.firmware.model = Some("A3048".into());
         state.firmware.reported = Some(reported.into());
         state
     }
@@ -974,6 +988,9 @@ mod tests {
         assert_eq!(check(&worn, release), Err(Refusal::NotInCase));
         let unplugged = state(EarStatus::InCase, ChargingStatus::Discharging, OLD);
         assert_eq!(check(&unplugged, release), Ok(()), "the pods defer, not us");
+        let mut pro_3 = ready.clone();
+        pro_3.firmware.model = Some("A3064".into());
+        assert_eq!(check(&pro_3, release), Err(Refusal::Unsupported));
         let same = state(
             EarStatus::InCase,
             ChargingStatus::Charging,

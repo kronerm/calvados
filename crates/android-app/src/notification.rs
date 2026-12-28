@@ -21,7 +21,7 @@ use crate::proto::firmware::Release;
 use crate::proto::pod_settings::{Kind, PodSetting};
 use crate::proto::settings::Setting;
 use crate::proto::state::PeerUpdate;
-use crate::proto::update::UpdateStatus;
+use crate::proto::update::{self, UpdateStatus};
 use crate::service::Conn;
 
 const CHANNEL_ID: &str = "calvados_persistent";
@@ -192,7 +192,9 @@ impl Content {
         let settings = engine.settings();
         let name = state.name.as_deref().unwrap_or("AirPods");
         let connected = matches!(conn, Conn::Connected { .. });
-        let newer = latest.filter(|latest| latest.is_newer_than(&state.firmware));
+        let newer = latest.filter(|latest| {
+            update::supported(&state.firmware) && latest.is_newer_than(&state.firmware)
+        });
         let text = match conn {
             Conn::Disconnected { .. } => "Not connected",
             Conn::Connecting { .. } => "Connecting…",

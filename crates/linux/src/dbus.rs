@@ -10,7 +10,7 @@ use protocol::engine::Engine;
 use protocol::firmware::Release;
 use protocol::pod_settings::PodSetting;
 use protocol::settings::Setting;
-use protocol::update::{Goal, UpdateStatus};
+use protocol::update::{self, Goal, UpdateStatus};
 use tokio::sync::{oneshot, watch};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::object_server::InterfaceRef;
@@ -126,7 +126,8 @@ impl Status {
                 .collect(),
             firmware: display::firmware(&state.firmware).unwrap_or_default(),
             latest_firmware: latest.map(Release::to_string).unwrap_or_default(),
-            firmware_update: latest.is_some_and(|latest| latest.is_newer_than(&state.firmware)),
+            firmware_update: update::supported(&state.firmware)
+                && latest.is_some_and(|latest| latest.is_newer_than(&state.firmware)),
             peer_update: state
                 .peer_update
                 .map_or_else(WirePeerUpdate::default, |peer| {
@@ -299,7 +300,8 @@ impl CalvadosService {
         self.snapshot().latest_firmware
     }
 
-    /// `LatestFirmware` is newer than `Firmware`.
+    /// `LatestFirmware` is newer than `Firmware`, on a model the update
+    /// has been done on.
     #[zbus(property)]
     fn firmware_update(&self) -> bool {
         self.snapshot().firmware_update

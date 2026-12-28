@@ -3422,6 +3422,7 @@ mod tests {
             let fx = e.tick(later());
             assert_eq!(kinds(&fx), [0x00, 0x01, 0x03], "the version query");
             feed(&mut e, CONNECTED_DEVICES);
+            e.state.firmware.model = Some("A3048".into());
             e.state.firmware.reported = Some("71.2256000021000000.6663".into());
             e
         }
