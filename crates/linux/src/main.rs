@@ -476,13 +476,7 @@ async fn attach(daemon: &Daemon, after: Duration) -> anyhow::Result<Session> {
 /// so pods paired later are picked up. BlueZ state only: no radio traffic.
 async fn connected_airpods(adapter: &bluer::Adapter) -> (bluer::Device, Link) {
     loop {
-        let found = match bluez::find_airpods(adapter).await {
-            Ok(airpods) => bluez::wait_connected(&airpods)
-                .await
-                .map(|link| (airpods, link)),
-            Err(e) => Err(e),
-        };
-        match found {
+        match bluez::find_airpods(adapter).await {
             Ok((airpods, link)) => {
                 tracing::info!(address = %airpods.address(), ?link, "AirPods connected");
                 return (airpods, link);

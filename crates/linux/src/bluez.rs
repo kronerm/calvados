@@ -4,7 +4,7 @@
 use std::time::Duration;
 
 use bluer::{DeviceEvent, DeviceProperty, Uuid};
-use futures_util::StreamExt as _;
+use futures_util::{StreamExt as _, stream::FuturesUnordered};
 
 use crate::CONNECT_TIMEOUT;
 
@@ -32,8 +32,9 @@ fn configures_apple_device_id(conf: &str) -> bool {
     })
 }
 
-/// First paired AirPods ([`protocol::connection::is_airpods`]).
-pub async fn find_airpods(adapter: &bluer::Adapter) -> anyhow::Result<bluer::Device> {
+/// Wait on all paired AirPods. The first pair BlueZ lists may be in its case.
+pub async fn find_airpods(adapter: &bluer::Adapter) -> anyhow::Result<(bluer::Device, Link)> {
+    let mut waiting = FuturesUnordered::new();
     for addr in adapter.device_addresses().await? {
         let device = adapter.device(addr)?;
         let uuids = (device.uuids().await?.into_iter().flatten())
@@ -42,15 +43,21 @@ pub async fn find_airpods(adapter: &bluer::Adapter) -> anyhow::Result<bluer::Dev
         let name = device.name().await?;
         let is_airpods = protocol::connection::is_airpods(name.as_deref(), &uuids);
         if is_airpods && device.is_paired().await? {
-            return Ok(device);
+            waiting.push(async move {
+                let link = wait_connected(&device).await?;
+                Ok((device, link))
+            });
         }
     }
-    anyhow::bail!("no paired AirPods found")
+    let Some(connected) = waiting.next().await else {
+        anyhow::bail!("no paired AirPods found");
+    };
+    connected
 }
 
 /// Resolve once BlueZ reports `device` connected (its property signal, not a
 /// poll). Errors when the device goes away, e.g. is unpaired.
-pub async fn wait_connected(device: &bluer::Device) -> anyhow::Result<Link> {
+async fn wait_connected(device: &bluer::Device) -> anyhow::Result<Link> {
     // Subscribe before checking, so a connect in between isn't missed.
     let mut events = device.events().await?;
     if device.is_connected().await? {
