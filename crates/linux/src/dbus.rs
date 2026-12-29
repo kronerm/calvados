@@ -11,6 +11,7 @@ use protocol::firmware::Release;
 use protocol::pod_settings::PodSetting;
 use protocol::settings::Setting;
 use protocol::update::{self, Goal, UpdateStatus};
+use tokio::net::UnixStream;
 use tokio::sync::{oneshot, watch};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::object_server::InterfaceRef;
@@ -261,6 +262,24 @@ impl CalvadosService {
         self.ensure_connected()?;
         tracing::info!("D-Bus: take the audio");
         self.0.inputs.send(Input::Take).map_err(|_| stopping())
+    }
+
+    /// One byte per reading, in bpm. Close the socket to stop.
+    async fn heart_rate(&self) -> zbus::fdo::Result<zbus::zvariant::OwnedFd> {
+        self.ensure_connected()?;
+        let failed = |e: std::io::Error| zbus::fdo::Error::Failed(e.to_string());
+        let (writer, reader) = UnixStream::pair().map_err(failed)?;
+        let fd = std::os::fd::OwnedFd::from(reader.into_std().map_err(failed)?);
+        let (reply, answer) = oneshot::channel();
+        self.0
+            .inputs
+            .send(Input::HeartRate(writer, reply))
+            .map_err(|_| stopping())?;
+        answer
+            .await
+            .map_err(|_| stopping())?
+            .map_err(|reason| zbus::fdo::Error::Failed(reason.into()))?;
+        Ok(fd.into())
     }
 
     /// `not-owning` | `claiming` | `owning`

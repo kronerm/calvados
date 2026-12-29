@@ -160,6 +160,7 @@ For scripts and other bars; the same is on D-Bus as `dev.kroner.Calvados`.
 
 ```sh
 calvados watch                                 # the state as JSON, a line per change
+calvados heart-rate                            # Pro 3, one reading per line in bpm
 calvados take                                  # the audio to this computer (the panel's "Take over")
 calvados set auto-switch|auto-connect on|off|toggle
 calvados set noise anc|transparency|adaptive|next
@@ -168,6 +169,14 @@ calvados set pod <setting> <value>|toggle      # e.g. conversation-awareness on
 calvados rename <name>
 calvados firmware status|update|cancel
 ```
+
+For heart rate on Pro 3 with firmware 9, wear either AirPod or both
+and run `calvados heart-rate`. Only the sensor layout seen on 9B47 is
+recognised. The first reading took about six seconds, then one
+came every second. Press Ctrl+C to stop. Taking both out of your ears
+pauses the readings. The command ends after 15 seconds without a reading,
+when both buds go in the case or when the link drops. Only the requesting
+client gets the readings. They're left out of `watch` and the logs.
 
 ## Updating the AirPods' firmware
 
@@ -224,6 +233,10 @@ bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 
 - [LibrePods]: most of what's known about the AirPods protocol, the BLE
   advertisement, and the Android approach (both Bluetooth stack hooks).
+  Thanks to [Ripthulhu](https://github.com/Ripthulhu/librepods),
+  [Dardrai](https://github.com/librepods-org/librepods/pull/914) and
+  [oenderg](https://github.com/librepods-org/librepods/commit/5b8146f18e38032684b9f7281bd1018e997c0ebc)
+  for working out the sensor messages and checks.
 - [openulla]: the firmware's AAP framing and command table.
 - [pods] (MIT): the microphone over AACP and its AAC-ELD decoder, which
   calvados builds in.

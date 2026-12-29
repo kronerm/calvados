@@ -123,6 +123,9 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   after 0.25-1.0 s, the stop's `04 01` after 0.25 s; no unit lost in 16 s.
   Media started while it ran wasn't named in `AudioSource` (it stayed
   `MIC`), so the stream check waits while the uplink runs.
+- `aacp/heart_rate.rs` — Pro 3 (9B47), opcode 0x17, class 0x100000.
+  Discover the report service on demand and again at a primary change.
+  The command goes to service 84 (docs/features.md).
 - `aacp/crash_log.rs` — the pods' saved crash logs (docs/firmware.md, "Crash
   logs"): opcode 0x17 is `[class u32 LE] [len u16 LE]` + body, class 0x400
   from the pods, 0x200 a host's requests. A reboot leaves each crashed
@@ -474,6 +477,9 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   peers). Writes go to the loop as `Input`s; a setting's setter (and
   `Cycle`'s) waits until the status shows it, so zbus' own changed signal,
   sent after the setter, is current too.
+  `HeartRate` returns a Unix socket to one reader, one byte per sample.
+  Closing it ends the request, including while waiting for the first
+  reading. Keep samples out of `Status` and the AACP traces.
 - `mpris.rs` — pause/resume of MPRIS players on one ordered worker task,
   and whether media plays here (`Media::playback`, the engine's
   `LocalAudio`). A player counts only while it's `Playing` *and* its
