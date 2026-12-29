@@ -603,8 +603,8 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   `record`). `Effect::Mic`'s units are decoded there (`pods-aac`, a git
   dependency on superultrainc/pods pinned by commit: MIT, pure Rust, made
   for this one configuration) into an `rtrb` ring the realtime callback
-  reads: 90 ms held before playing (again after running dry), silence
-  for up to 8 lost units by their stamps, a skip down to 90 ms once 240
+  reads: 150 ms held before playing (again after running dry), silence
+  for up to 8 lost units by their stamps, a skip down to 150 ms once 300
   ms wait. The pods' clock isn't the graph's, so the callback steers how
   fast the graph reads by the ring's averaged level
   (`pw_stream_set_rate`, PipeWire 1.4, realtime-safe; above 1 reads

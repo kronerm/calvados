@@ -23,9 +23,8 @@ use tokio::sync::watch;
 const SAMPLE: usize = size_of::<f32>();
 /// A unit's ticks on the stamps' clock.
 const STAMP_STEP: u32 = 180;
-/// Held before playing out, against the radio's jitter: the pods send four
-/// units every 30 ms.
-const PREFILL: usize = 12 * SAMPLES_PER_UNIT;
+/// Five 30 ms packets cover the 135 ms stalls seen with A2DP idle.
+const PREFILL: usize = 20 * SAMPLES_PER_UNIT;
 /// How far the reading rate follows the ring's level: the pods' clock and
 /// the graph's drift apart, and without it the ring runs dry or over
 /// every so often. A second of excess would be 10 %, capped at
@@ -37,7 +36,7 @@ const MAX_PULL: f64 = 0.005;
 const LEVEL_READS: f64 = 64.0;
 /// More than this waiting means the reader fell behind (clocks drift, a
 /// burst after a stall): skipped down to [`PREFILL`].
-const BEHIND: usize = 32 * SAMPLES_PER_UNIT;
+const BEHIND: usize = 2 * PREFILL;
 const RING: usize = 64 * SAMPLES_PER_UNIT;
 /// Lost units are filled with silence up to this many; a larger hole in
 /// the stamps is a new run.
@@ -394,6 +393,19 @@ mod tests {
         assert_eq!(read(&mut playout, 4), [0.0; 4]);
         producer.push(-1.0).unwrap();
         assert_eq!(read(&mut playout, 4), [1.0, 2.0, 3.0, 4.0]);
+    }
+
+    #[test]
+    fn a_135_ms_gap_between_packets_does_not_run_dry() {
+        let (mut producer, mut playout) = playout();
+        let packet = 4 * SAMPLES_PER_UNIT;
+        for _ in 0..5 {
+            (0..packet).for_each(|_| producer.push(1.0).unwrap());
+            read(&mut playout, packet);
+        }
+        // Already read 30 ms since the last packet.
+        let rest = read(&mut playout, 14 * SAMPLES_PER_UNIT);
+        assert!(rest.iter().all(|&sample| sample == 1.0));
     }
 
     #[test]
