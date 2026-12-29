@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::MacAddress;
@@ -407,7 +408,7 @@ enum VersionQuery {
 #[derive(Debug)]
 enum Update {
     /// The platform fetches the package for this release.
-    Downloading(Release, Goal),
+    Downloading(Arc<Release>, Goal),
     Running(Updater),
     /// Ended before it ran.
     Failed(Failure),
@@ -1574,7 +1575,7 @@ impl Engine {
         &mut self,
         release: Option<Release>,
         goal: Goal,
-    ) -> Result<Vec<Effect>, Refusal> {
+    ) -> Result<(Arc<Release>, Vec<Effect>), Refusal> {
         let release = self.may_update(release, goal).inspect_err(|&refusal| {
             // Shown as the update's status on both UIs, like a failure, when
             // there's something to do about it; not over a running update,
@@ -1585,11 +1586,12 @@ impl Engine {
         })?;
         tracing::info!(%release, ?goal, "firmware update: fetching the package");
         self.latest = Some(release.clone());
-        self.update = Some(Update::Downloading(release, goal));
+        let release = Arc::new(release);
+        self.update = Some(Update::Downloading(release.clone(), goal));
         if let Some(session) = self.session_mut() {
             session.told = None;
         }
-        Ok(self.tell_update(UpdateStatus::Downloading))
+        Ok((release, self.tell_update(UpdateStatus::Downloading)))
     }
 
     fn may_update(&self, release: Option<Release>, goal: Goal) -> Result<Release, Refusal> {
@@ -1624,10 +1626,19 @@ impl Engine {
 
     /// The package [`Engine::prepare_update`] asked for, `None` when it
     /// couldn't be had: checked again, then offered.
-    pub fn package(&mut self, package: Option<Package>, now: Instant) -> Vec<Effect> {
+    pub fn package(
+        &mut self,
+        request: &Arc<Release>,
+        package: Option<Package>,
+        now: Instant,
+    ) -> Vec<Effect> {
         let Some(Update::Downloading(release, goal)) = &self.update else {
             return Vec::new();
         };
+        // A cancelled download can finish during another pair's update to the same build.
+        if !Arc::ptr_eq(request, release) {
+            return Vec::new();
+        }
         let (release, goal) = (release.clone(), *goal);
         let started = package
             .filter(|package| {
@@ -3513,8 +3524,8 @@ mod tests {
         }
 
         fn running(e: &mut Engine) {
-            e.prepare_update(release(), Goal::Install).unwrap();
-            let fx = e.package(Some(package()), later());
+            let (request, _) = e.prepare_update(release(), Goal::Install).unwrap();
+            let fx = e.package(&request, Some(package()), later());
             assert_eq!(told(&fx), [News::Update(UpdateStatus::Offered)]);
             assert_eq!(kinds(&fx), [0x00, 0x01, 0x05], "offered at once");
         }
@@ -3570,9 +3581,9 @@ mod tests {
         #[test]
         fn a_case_probe_ends_once_the_case_answered() {
             let mut e = ready();
-            e.prepare_update(release(), Goal::ProbeCase).unwrap();
+            let (request, _) = e.prepare_update(release(), Goal::ProbeCase).unwrap();
             assert_eq!(
-                kinds(&e.package(Some(package()), later())),
+                kinds(&e.package(&request, Some(package()), later())),
                 [0x00, 0x01, 0x05]
             );
             from_pods(&mut e, 0x17, &[0, 1], later());
@@ -3598,8 +3609,8 @@ mod tests {
                 e.prepare_update(release(), Goal::Install).err(),
                 Some(Refusal::NotNewer)
             );
-            e.prepare_update(release(), Goal::ProbeCase).unwrap();
-            let offer = uarp(&e.package(Some(package()), later()))
+            let (request, _) = e.prepare_update(release(), Goal::ProbeCase).unwrap();
+            let offer = uarp(&e.package(&request, Some(package()), later()))
                 .into_iter()
                 .find(|message| message[1] == 0x05)
                 .unwrap();
@@ -3713,7 +3724,7 @@ mod tests {
                 Err(Refusal::NotConnected)
             );
             let mut e = ready();
-            let fx = e.prepare_update(release(), Goal::Install).unwrap();
+            let (_, fx) = e.prepare_update(release(), Goal::Install).unwrap();
             assert_eq!(told(&fx), [News::Update(UpdateStatus::Downloading)]);
             assert_eq!(
                 e.prepare_update(release(), Goal::Install),
@@ -3848,33 +3859,42 @@ mod tests {
             );
             // Cancelled while downloading: the package comes to nothing.
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
+            let (old, _) = e.prepare_update(release(), Goal::Install).unwrap();
             e.cancel_update();
-            assert_eq!(e.package(Some(package()), later()), []);
+            assert_eq!(e.package(&old, Some(package()), later()), []);
+            let (retry, _) = e.prepare_update(release(), Goal::Install).unwrap();
+            assert!(e.package(&old, None, later()).is_empty());
+            assert!(e.package(&old, Some(package()), later()).is_empty());
+            assert_eq!(e.update_status(), Some(UpdateStatus::Downloading));
+            assert_eq!(
+                kinds(&e.package(&retry, Some(package()), later())),
+                [0, 1, 5]
+            );
         }
 
         #[test]
         fn a_package_is_checked_again() {
             let mut e = ready();
-            e.prepare_update(release_of("9.0.349"), Goal::Install)
+            let (request, _) = e
+                .prepare_update(release_of("9.0.349"), Goal::Install)
                 .unwrap();
-            e.package(Some(package()), later());
+            e.package(&request, Some(package()), later());
             assert_eq!(
                 e.update_status(),
                 Some(UpdateStatus::Failed(Failure::Download)),
                 "not the release's"
             );
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
+            let (request, _) = e.prepare_update(release(), Goal::Install).unwrap();
             e.state.firmware.exact = "9.0.348".parse().ok();
-            e.package(Some(package()), later());
+            e.package(&request, Some(package()), later());
             assert_eq!(
                 e.update_status(),
                 Some(UpdateStatus::Failed(Failure::Refused(Refusal::NotNewer)))
             );
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
-            let fx = e.package(None, later());
+            let (request, _) = e.prepare_update(release(), Goal::Install).unwrap();
+            let fx = e.package(&request, None, later());
             assert_eq!(
                 told(&fx),
                 [News::Update(UpdateStatus::Failed(Failure::Download))]

@@ -9,8 +9,9 @@ use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context as _;
-use protocol::firmware::{BuildId, Release};
+use protocol::firmware::{Asset, BuildId, Release};
 use protocol::superbinary::Package;
+use sha2::{Digest as _, Sha256};
 
 mod catalog;
 
@@ -19,10 +20,6 @@ const TIMEOUT: Duration = Duration::from_secs(30);
 /// For the package: 11 MB zipped for 9A348.
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(10 * 60);
 const DOWNLOAD_LIMIT: u64 = 256 * 1024 * 1024;
-/// The SuperBinary inside the asset's zip.
-const PACKAGE_NAME: &str = "AssetData/Firmware.acsw/firmware.uarp";
-/// Its build's `SourceVersion` and `BuildVersion`, as the pods report them.
-const VERSION_NAME: &str = "AssetData/Firmware.acsw/version.plist";
 
 /// The checks so far, by product (its models, as asked); owned by the
 /// platform's loop.
@@ -109,10 +106,10 @@ impl Client {
             .call()?
             .body_mut()
             .read_to_vec()?;
-        Ok(catalog::parse(&body).map(|mut release| {
-            release.id = release.package.as_deref().and_then(|url| {
-                self.build_id(url)
-                    .inspect_err(|e| tracing::info!(%url, "the package's build: {e:#}"))
+        Ok(catalog::parse(&body, model).map(|mut release| {
+            release.id = release.package.as_ref().and_then(|asset| {
+                self.build_id(&asset.url)
+                    .inspect_err(|e| tracing::info!(%model, "the package's build: {e:#}"))
                     .ok()
             });
             release
@@ -130,23 +127,18 @@ impl Client {
             .get("content-length")
             .and_then(|length| length.to_str().ok()?.parse().ok())
             .context("no length")?;
-        let zip = io::BufReader::with_capacity(
-            64 * 1024,
-            Ranges {
-                agent: &self.0,
-                url,
-                length,
-                at: 0,
-            },
-        );
+        let zip = Ranges {
+            agent: &self.0,
+            url,
+            length,
+            at: 0,
+            start: 0,
+            bytes: Vec::new(),
+        };
         let mut archive = zip::ZipArchive::new(zip)?;
-        let mut xml = Vec::new();
-        archive
-            .by_name(VERSION_NAME)?
-            .take(64 * 1024)
-            .read_to_end(&mut xml)?;
-        let plist = plist::Value::from_reader_xml(xml.as_slice())?;
-        let text = |key| plist.as_dictionary()?.get(key)?.as_string();
+        let (_, bundle) = bundle(&mut archive)?;
+        let plist = info(&mut archive, &format!("{bundle}/version.plist"))?;
+        let text = |key| plist.get(key)?.as_string();
         let (source, build) = text("SourceVersion")
             .zip(text("BuildVersion"))
             .context("no SourceVersion or BuildVersion")?;
@@ -164,21 +156,24 @@ impl Client {
             .ok()
     }
 
-    /// `release`'s package: `<cache>/<build>.uarp` if it still checks out,
-    /// else downloaded, checked and cached there.
+    /// Cache the whole zip by its catalog digest. Both generations of buds
+    /// and the Pro 3 case have a 9B47 with a different image.
     fn package(&self, release: &Release, cache: &Path) -> anyhow::Result<Package> {
-        let path = cache.join(format!("{}.uarp", release.build));
-        let from_cache = std::fs::read(&path)
-            .ok()
-            .and_then(|bytes| checked(bytes, release).ok());
-        if let Some(package) = from_cache {
+        let asset = release
+            .package
+            .as_ref()
+            .context("the catalog names no package")?;
+        let path = asset
+            .sha256
+            .map(|hash| cache.join(format!("{}.zip", hex::encode(hash))));
+        if let Some(path) = &path
+            && let Ok(zip) = std::fs::read(path)
+            && let Ok(package) = checked(&zip, asset, release)
+        {
             tracing::info!(path = %path.display(), "firmware package from the cache");
             return Ok(package);
         }
-        let url = release
-            .package
-            .as_deref()
-            .context("the catalog names no package")?;
+        let url = &asset.url;
         tracing::info!(%url, "downloading the firmware package");
         let zip = self
             .0
@@ -191,8 +186,10 @@ impl Client {
             .with_config()
             .limit(DOWNLOAD_LIMIT)
             .read_to_vec()?;
-        let package = checked(unzip(&zip)?, release)?;
-        if let Err(e) = store(&path, package.bytes()) {
+        let package = checked(&zip, asset, release)?;
+        if let Some(path) = path
+            && let Err(e) = store(&path, &zip)
+        {
             tracing::warn!(path = %path.display(), "caching the firmware package: {e}");
         }
         Ok(package)
@@ -205,6 +202,8 @@ struct Ranges<'a> {
     url: &'a str,
     length: u64,
     at: u64,
+    start: u64,
+    bytes: Vec<u8>,
 }
 
 impl Read for Ranges<'_> {
@@ -212,29 +211,43 @@ impl Read for Ranges<'_> {
         if self.at >= self.length || buf.is_empty() {
             return Ok(0);
         }
-        let end = (self.at + buf.len() as u64).min(self.length) - 1;
-        let bytes = self
-            .agent
-            .get(self.url)
-            .header("Range", &format!("bytes={}-{end}", self.at))
-            .call()
-            .and_then(|mut response| {
-                partial(response.status().as_u16())?;
-                response.body_mut().read_to_vec()
-            })
-            .map_err(io::Error::other)?;
-        let read = bytes.len().min(buf.len());
-        buf[..read].copy_from_slice(&bytes[..read]);
+        // The directory and both plists usually fit in one read at the end.
+        // Keep it across the zip reader's seeks.
+        if !(self.start..self.start + self.bytes.len() as u64).contains(&self.at) {
+            const WINDOW: u64 = 4096;
+            let start = self.at.min(self.length.saturating_sub(WINDOW));
+            let end = start.saturating_add(WINDOW).min(self.length) - 1;
+            let mut response = self
+                .agent
+                .get(self.url)
+                .header("Range", &format!("bytes={start}-{end}"))
+                .call()
+                .map_err(io::Error::other)?;
+            let range = format!("bytes {start}-{end}/{}", self.length);
+            if response.status() != 206
+                || response
+                    .headers()
+                    .get("content-range")
+                    .is_none_or(|s| !s.as_bytes().eq_ignore_ascii_case(range.as_bytes()))
+            {
+                return Err(io::Error::other("wrong range for the firmware zip"));
+            }
+            let length = end - start + 1;
+            let bytes = response
+                .body_mut()
+                .with_config()
+                .limit(length + 1) // leave room for the EOF check
+                .read_to_vec()
+                .map_err(io::Error::other)?;
+            if bytes.len() as u64 != length {
+                return Err(io::Error::other("wrong range length for the firmware zip"));
+            }
+            self.start = start;
+            self.bytes = bytes;
+        }
+        let read = (&self.bytes[(self.at - self.start) as usize..]).read(buf)?;
         self.at += read as u64;
         Ok(read)
-    }
-}
-
-/// Only a partial answer: a whole file would be read into one buffer.
-fn partial(status: u16) -> Result<(), ureq::Error> {
-    match status {
-        206 => Ok(()),
-        _ => Err(ureq::Error::StatusCode(status)),
     }
 }
 
@@ -250,8 +263,73 @@ impl Seek for Ranges<'_> {
     }
 }
 
-/// `bytes` as `release`'s package, checked.
-fn checked(bytes: Vec<u8>, release: &Release) -> anyhow::Result<Package> {
+fn info<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    path: &str,
+) -> anyhow::Result<plist::Dictionary> {
+    let bytes = member(zip, path, 1 << 20)?;
+    plist::Value::from_reader(io::Cursor::new(bytes))?
+        .into_dictionary()
+        .context("expected a property list")
+}
+
+fn member<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+    path: &str,
+    limit: u64,
+) -> anyhow::Result<Vec<u8>> {
+    let file = zip.by_name(path)?;
+    let size = file.size();
+    anyhow::ensure!(size <= limit, "firmware member too large");
+    let mut bytes = Vec::with_capacity(size as usize);
+    file.take(size + 1).read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 == size, "wrong firmware member size");
+    Ok(bytes)
+}
+
+fn name<'a>(info: &'a plist::Dictionary, key: &str) -> anyhow::Result<&'a str> {
+    info.get(key)
+        .and_then(plist::Value::as_string)
+        .filter(|s| !matches!(*s, "" | "." | "..") && !s.contains(['/', '\\', '\0']))
+        .context("invalid firmware member name")
+}
+
+fn bundle<R: Read + Seek>(
+    zip: &mut zip::ZipArchive<R>,
+) -> anyhow::Result<(plist::Dictionary, String)> {
+    let outer = info(zip, "Info.plist")?;
+    let fields = outer
+        .get("MobileAssetProperties")
+        .and_then(plist::Value::as_dictionary)
+        .context("missing MobileAssetProperties")?;
+    let path = format!("AssetData/{}", name(fields, "FirmwareBundle")?);
+    Ok((outer, path))
+}
+
+fn checked(zip: &[u8], asset: &Asset, release: &Release) -> anyhow::Result<Package> {
+    if let Some(hash) = asset.sha256 {
+        anyhow::ensure!(
+            Sha256::digest(zip).as_slice() == hash,
+            "wrong archive digest"
+        );
+    }
+    let mut archive = zip::ZipArchive::new(io::Cursor::new(zip))?;
+    let (outer, bundle) = bundle(&mut archive)?;
+    let fields = outer["MobileAssetProperties"]
+        .as_dictionary()
+        .context("no asset")?;
+    let inner = info(&mut archive, &format!("{bundle}/Info.plist"))?;
+    let model = &asset.model;
+    anyhow::ensure!(
+        name(&outer, "CFBundleIdentifier")? == format!("com.apple.MobileAsset.UARP.{model}")
+            && name(fields, "DeviceName")? == model
+            && name(fields, "Build")? == release.build
+            && name(&inner, "CFBundleIdentifier")?
+                == format!("com.apple.accessory.updater.payload.{model}"),
+        "wrong firmware bundle"
+    );
+    let image = name(&inner, "FirmwareImageFile")?;
+    let bytes = member(&mut archive, &format!("{bundle}/{image}"), DOWNLOAD_LIMIT)?;
     let package = Package::parse(bytes)?;
     anyhow::ensure!(
         package.version() == release.version,
@@ -260,14 +338,6 @@ fn checked(bytes: Vec<u8>, release: &Release) -> anyhow::Result<Package> {
         release.version
     );
     Ok(package)
-}
-
-fn unzip(zip: &[u8]) -> anyhow::Result<Vec<u8>> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(zip))?;
-    let mut file = archive.by_name(PACKAGE_NAME)?;
-    let mut bytes = Vec::with_capacity(usize::try_from(file.size()).unwrap_or(0));
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
 }
 
 /// Written aside, then renamed: never a half package under the name.

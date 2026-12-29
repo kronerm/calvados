@@ -193,7 +193,7 @@ impl Content {
         let name = state.name.as_deref().unwrap_or("AirPods");
         let connected = matches!(conn, Conn::Connected { .. });
         let newer = latest.filter(|latest| {
-            update::supported(&state.firmware) && latest.is_newer_than(&state.firmware)
+            update::supported(&state.firmware, latest) && latest.is_newer_than(&state.firmware)
         });
         let text = match conn {
             Conn::Disconnected { .. } => "Not connected",
