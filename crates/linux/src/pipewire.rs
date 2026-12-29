@@ -25,9 +25,9 @@ use pw::spa::utils::{Id, SpaTypes};
 use pw::types::ObjectType;
 use tokio::sync::watch;
 
-/// How long after a request the profile is held against changes: the card
-/// may not exist yet, and WirePlumber restores a remembered profile right
-/// after creating it. Later changes (e.g. by hand) are left alone, but the
+/// Hold the profile against changes from when it can first be selected.
+/// The card can appear long after the request, then WirePlumber restores a
+/// remembered profile. Later changes (e.g. by hand) are left alone, but the
 /// requested profile is selected again whenever it becomes available again:
 /// when the pods drop A2DP (a stream start they never answered, aborted by
 /// BlueZ) the card falls back to `off`, and nothing else restores it.
@@ -62,6 +62,7 @@ struct Request {
 /// What the PipeWire thread is asked to do.
 enum Message {
     Profile(Request),
+    ClearProfile,
     /// Suspend the output node whose name starts with this.
     RestartStream(String),
     /// Lower (`true`) or restore that node's volume.
@@ -106,6 +107,11 @@ impl Audio {
         let _ = self
             .requests
             .send(Message::Profile(Request { card, profile }));
+    }
+
+    /// Forget the session's request without changing the card.
+    pub fn clear_profile(&self) {
+        let _ = self.requests.send(Message::ClearProfile);
     }
 
     /// Suspend the pods' output node; with streams linked it starts again
@@ -193,8 +199,8 @@ struct Stream {
 }
 
 struct State {
-    /// Requested profile, enforced until the instant.
-    desired: Option<(Request, Instant)>,
+    /// Requested profile and its deadline, set once the card is ready.
+    desired: Option<(Request, Option<Instant>)>,
     /// By PipeWire global id.
     cards: HashMap<u32, Card>,
     /// `bluez_output.*` nodes by global id, with their names.
@@ -232,11 +238,11 @@ impl State {
     /// Correct the requested card's profile if it differs: while enforcing,
     /// or when it just became available again.
     fn enforce(&mut self, check: Check) {
-        let Some((request, until)) = &self.desired else {
+        let Some((request, until)) = &mut self.desired else {
             return;
         };
         let wanted = request.profile.name();
-        if matches!(check, Check::Change) && Instant::now() >= *until {
+        if matches!(check, Check::Change) && until.is_some_and(|end| Instant::now() >= end) {
             return;
         }
         let Some(card) = self
@@ -256,11 +262,12 @@ impl State {
                 "card profiles not known yet"
             );
         };
-        if active == wanted || card.pending == Some(wanted) {
-            return;
-        }
         if !available {
             return tracing::debug!(profile = wanted, "profile unavailable for now");
+        }
+        until.get_or_insert_with(|| Instant::now() + ENFORCE_WINDOW);
+        if active == wanted || card.pending == Some(wanted) {
+            return;
         }
         tracing::info!(profile = wanted, was = %active, ?check, "setting audio profile");
         card.pending = Some(wanted);
@@ -300,9 +307,10 @@ fn run(
             let mut state = state.borrow_mut();
             match message {
                 Message::Profile(request) => {
-                    state.desired = Some((request, Instant::now() + ENFORCE_WINDOW));
+                    state.desired = Some((request, None));
                     state.enforce(Check::Change);
                 }
+                Message::ClearProfile => state.desired = None,
                 Message::RestartStream(prefix) => {
                     match state
                         .outputs
@@ -496,13 +504,18 @@ fn on_profile_param(state: &RefCell<State>, card: u32, kind: ParamType, pod: &Po
         return tracing::debug!(?kind, "unparsed profile param");
     };
     let mut state = state.borrow_mut();
-    let Some(card) = state.cards.get_mut(&card) else {
+    let State { cards, desired, .. } = &mut *state;
+    let Some(card) = cards.get_mut(&card) else {
         return;
     };
     let check = match kind {
         ParamType::EnumProfile => {
             let was = card.profiles.insert(name.clone(), listed);
-            let revived = listed.available && was.is_some_and(|was| !was.available);
+            let revived = listed.available
+                && was.is_some_and(|was| !was.available)
+                && desired.as_ref().is_some_and(|(request, _)| {
+                    request.card == card.name && request.profile.name() == name
+                });
             if revived {
                 tracing::debug!(card = card.name, profile = name, "profile available again");
             }
