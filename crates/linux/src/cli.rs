@@ -2,7 +2,7 @@
 //! firmware …`: clients of the running daemon's D-Bus object, for scripts and shells that can run a
 //! command but can't speak D-Bus (e.g. Noctalia plugins), and for people.
 
-use std::io::Write as _;
+use std::io::{IsTerminal as _, Write as _};
 
 use futures_util::{Stream, StreamExt as _, stream};
 use protocol::aacp::NoiseControlMode;
@@ -32,10 +32,12 @@ usage: calvados                      run the daemon
        calvados rename NAME         rename the AirPods
        calvados firmware status     the firmware, the latest release, an update
        calvados firmware update     update the AirPods to the latest release
+       calvados firmware update-case
+                                    update a Pro 3 case (A3122, asks first)
        calvados firmware cancel     stop an update
        calvados firmware try-probe-case
                                     ask the case its version through a bud
-                                    (needs a newer release; never installs)";
+                                    (never installs)";
 
 #[zbus::proxy(
     interface = "dev.kroner.Calvados1",
@@ -70,6 +72,11 @@ trait Calvados {
     #[zbus(property)]
     fn peer_update(&self) -> zbus::Result<WirePeerUpdate>;
     fn start_update(&self) -> zbus::Result<()>;
+    fn update_case(
+        &self,
+        confirmed_model: &str,
+        send_identifier_to_apple: bool,
+    ) -> zbus::Result<()>;
     fn cancel_update(&self) -> zbus::Result<()>;
     fn try_probe_case(&self) -> zbus::Result<()>;
     #[zbus(property)]
@@ -130,7 +137,8 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
         ["take"] => proxy.take_audio().await.map_err(failure),
         ["rename", name] => proxy.rename(name).await.map_err(failure),
         ["firmware", "status"] => firmware_status(&proxy).await,
-        ["firmware", "update"] => firmware_update(&bus, &proxy).await,
+        ["firmware", "update"] => firmware_update(&bus, &proxy, false).await,
+        ["firmware", "update-case"] => firmware_update(&bus, &proxy, true).await,
         ["firmware", "cancel"] => proxy.cancel_update().await.map_err(failure),
         ["firmware", "try-probe-case"] => probe_case(&bus, &proxy).await,
         _ => anyhow::bail!("{USAGE}"),
@@ -192,6 +200,7 @@ fn describe((state, percent, detail): &WireUpdate) -> Option<String> {
         }
         "staged" => "staged: close the lid".to_owned(),
         "done" => format!("updated to {detail}"),
+        "case" | "case-accepted" => detail.clone(),
         "failed" => format!("failed: {detail}"),
         _ => return None,
     })
@@ -229,20 +238,58 @@ closed and charging for about 30 minutes: the case copies the firmware to the
 other bud and installs it on both. Then open it; once the AirPods are
 connected, `calvados firmware status` shows the new version.";
 
-/// Start an update and follow it until it's staged, or fails.
-async fn firmware_update(bus: &zbus::Connection, proxy: &CalvadosProxy<'_>) -> anyhow::Result<()> {
-    let mut events = events(bus).await?;
-    proxy.start_update().await.map_err(failure)?;
-    println!(
-        "Updating the AirPods' firmware: keep both AirPods in the case, the lid open\n\
-         and the case charging, for about 8 minutes. Stopping this command doesn't\n\
-         stop the update (`calvados firmware cancel` does)."
+fn confirm_case() -> anyhow::Result<()> {
+    let stdin = std::io::stdin();
+    anyhow::ensure!(
+        stdin.is_terminal() && std::io::stdout().is_terminal(),
+        "confirm the case update in a terminal"
     );
+    print!(
+        "\
+This will update the charging case. Check its model yourself. The case may
+report only its name. Charge both buds and the case, put both buds inside,
+keep the lid open and leave the cable plugged in. Disconnect other hosts.
+Calvados will send the case identifier (ECID), nonce hash and firmware
+measurements to Apple for signing. Apple will see your IP address.
+The case may discard a diagnostic report once Calvados acknowledges it.
+Type A3122 to confirm the model and agree to send this request: "
+    );
+    std::io::stdout().flush()?;
+    let mut answer = String::new();
+    stdin.read_line(&mut answer)?;
+    anyhow::ensure!(answer.trim() == "A3122", "case update cancelled");
+    Ok(())
+}
+
+/// Start an update and follow it until it's staged, accepted or fails.
+async fn firmware_update(
+    bus: &zbus::Connection,
+    proxy: &CalvadosProxy<'_>,
+    case: bool,
+) -> anyhow::Result<()> {
+    if case {
+        confirm_case()?;
+    }
+    let mut events = events(bus).await?;
+    if case {
+        proxy.update_case("A3122", true).await.map_err(failure)?;
+        println!(
+            "Keep the lid open until asked to close it. The daemon continues if you quit.\n\
+                  Use `calvados firmware cancel` to stop before Apply."
+        );
+    } else {
+        proxy.start_update().await.map_err(failure)?;
+        println!(
+            "Updating the AirPods' firmware: keep both AirPods in the case, the lid open\n\
+             and the case charging, for about 8 minutes. Stopping this command doesn't\n\
+             stop the update (`calvados firmware cancel` does)."
+        );
+    }
     let mut last = None;
     loop {
         let update = proxy.update().await.map_err(failure)?;
         // Progress in steps of 5 %.
-        let shown = (update.0.clone(), update.1 / 5);
+        let shown = (update.0.clone(), update.1 / 5, update.2.clone());
         if last.as_ref() != Some(&shown) {
             if let Some(line) = describe(&update) {
                 println!("{line}");
@@ -250,6 +297,14 @@ async fn firmware_update(bus: &zbus::Connection, proxy: &CalvadosProxy<'_>) -> a
             last = Some(shown);
         }
         match update.0.as_str() {
+            "" if case => anyhow::bail!("lost the update, check the case version before retrying"),
+            "case-accepted" => {
+                println!(
+                    "Leave the case closed and charging for 30 minutes. Then reopen it and\n\
+                          check the running version with `calvados firmware try-probe-case`."
+                );
+                return Ok(());
+            }
             "staged" => {
                 println!("{STAGED}");
                 return Ok(());

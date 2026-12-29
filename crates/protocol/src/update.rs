@@ -2,17 +2,21 @@
 //! checked [`Package`] and serves what the primary bud asks for until it
 //! reports the image staged; [`check`] says whether to start at all.
 //!
-//! Never an apply: with both buds in the case, the case copies the staged
+//! Never an apply to the buds: the case copies the staged
 //! image to the other bud and applies both once the lid is closed (~30
-//! minutes; docs/sibling-and-case.md). [`crate::uarp`] has no message for it.
+//! minutes; docs/sibling-and-case.md). The A3122's own update is separate.
 
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::firmware::{ExactVersion, Firmware, Release};
 use crate::state::DeviceState;
 use crate::superbinary::Package;
+use crate::superbinary::rap::Request;
 use crate::uarp::{MAX_DATA, Message, Processing, Received, Rejection, UNKNOWN_ASSET};
+
+mod case;
 
 /// Our offer's asset id, as the GATT tool (since removed) used.
 const ASSET: u16 = 1;
@@ -48,6 +52,9 @@ pub enum Goal {
     /// staged (at most [`PROBE_CAP`] % served), withdrawn by
     /// [`PROBE_LIMIT`] or once the case answered.
     ProbeCase,
+    /// A capped probe holding the primary for an A3122 update. Only after
+    /// the user confirmed the model and sending its identifier to Apple.
+    InstallCase,
 }
 
 /// Where an update stands, local or a peer's.
@@ -191,6 +198,7 @@ pub enum Refusal {
     NotNewer,
     /// Not a model the update has been done on ([`supported`]).
     Unsupported,
+    CaseNotReady,
 }
 
 impl Refusal {
@@ -216,17 +224,25 @@ impl fmt::Display for Refusal {
             Self::VersionUnknown => "the AirPods' firmware version isn't known yet",
             Self::NotNewer => "the AirPods already run this firmware or a newer one",
             Self::Unsupported => "updating this AirPods model isn't supported yet",
+            Self::CaseNotReady => {
+                "connect only this host, update both buds first and plug in the A3122 case"
+            }
         })
     }
 }
 
 impl std::error::Error for Refusal {}
 
-/// Whether the update has been done on this model from calvados: the buds
-/// of AirPods Pro 2 (USB-C). Another model's catalog entry would offer it
-/// untried (AirPods Pro 3's is PR #2).
-pub fn supported(firmware: &Firmware) -> bool {
-    matches!(firmware.model.as_deref(), Some("A3047" | "A3048"))
+/// Only pairs updated from calvados. Both Pro 3 primaries took A3064's zip.
+pub fn supported(firmware: &Firmware, release: &Release) -> bool {
+    let asset = release.package.as_ref();
+    match firmware.model.as_deref() {
+        Some("A3047" | "A3048") => {
+            asset.is_none_or(|a| matches!(a.model.as_str(), "A3047" | "A3048" | "A2968"))
+        }
+        Some("A3063" | "A3064") => asset.is_some_and(|a| a.model == "A3064" && a.sha256.is_some()),
+        _ => false,
+    }
 }
 
 /// Whether pods in `state` take `release`: both buds in the open case (an
@@ -236,7 +252,7 @@ pub fn supported(firmware: &Firmware) -> bool {
 ///
 /// [`Firmware::older_than`]: crate::firmware::Firmware::older_than
 pub fn check(state: &DeviceState, release: &Release) -> Result<(), Refusal> {
-    if !supported(&state.firmware) {
+    if !supported(&state.firmware, release) {
         return Err(Refusal::Unsupported);
     }
     let newer = state
@@ -296,6 +312,7 @@ enum Transport {
 pub struct Updater {
     package: Package,
     goal: Goal,
+    case: Option<Box<case::Case>>,
     /// A probe's end.
     limit: Option<Instant>,
     /// A probe withholds data now.
@@ -316,10 +333,11 @@ pub struct Updater {
 impl Updater {
     pub fn new(package: Package, goal: Goal, now: Instant) -> Self {
         tracing::info!(version = %package.version(), ?goal, "firmware update: starting");
-        let limit = matches!(goal, Goal::ProbeCase).then_some(now + PROBE_LIMIT);
+        let limit = (!matches!(goal, Goal::Install)).then_some(now + PROBE_LIMIT);
         Self {
             package,
             goal,
+            case: None,
             limit,
             holding: false,
             phase: Phase::Offered,
@@ -338,6 +356,103 @@ impl Updater {
 
     pub fn goal(&self) -> Goal {
         self.goal
+    }
+
+    pub(crate) fn with_case(mut self, image: Package) -> Option<Self> {
+        if !matches!(self.goal, Goal::InstallCase)
+            || self.package.model.as_deref() != Some("A3064")
+            || image.model.as_deref() != Some("A3122")
+        {
+            return None;
+        }
+        self.case = Some(Box::new(case::Case::new(image)?));
+        Some(self)
+    }
+
+    pub(crate) fn case_status(&self) -> Option<(&'static str, &'static str)> {
+        self.case.as_ref().map(|case| case.status())
+    }
+
+    pub(crate) fn case_request(&mut self) -> Option<Arc<Request>> {
+        self.case.as_mut()?.take_request()
+    }
+
+    /// The primary and case count their own messages. The relay wrapper
+    /// belongs to the primary, just like the hold's data responses.
+    fn relay(&mut self, inner: Vec<u8>) -> Vec<u8> {
+        self.encode(Message::Relay {
+            downstream: crate::uarp::CASE,
+            message: &inner,
+        })
+    }
+
+    fn case_step(
+        &mut self,
+        now: Instant,
+        step: impl FnOnce(&mut case::Case) -> Result<Vec<Vec<u8>>, &'static str>,
+    ) -> Vec<Output> {
+        if !self.is_up() || !self.status().is_active() {
+            return Vec::new();
+        }
+        let staged = self.case.as_ref().is_some_and(|case| case.staged());
+        let expired = if staged {
+            now >= self.deadline + WATCHDOG
+        } else {
+            now >= self.deadline
+        };
+        if expired || self.limit.is_some_and(|limit| now >= limit) {
+            return self.change(|updater| updater.fail(Failure::Stalled));
+        }
+        self.change(|updater| {
+            let Some(case) = &mut updater.case else {
+                return Vec::new();
+            };
+            let messages = match step(case) {
+                Ok(messages) => messages,
+                Err(reason) => {
+                    let rescind = case.withdraw();
+                    case.failed(reason);
+                    rescind.into_iter().collect()
+                }
+            };
+            let finished = !case.active();
+            let deadline = if case.staged() { now } else { now + WATCHDOG };
+            updater.deadline = updater.limit.map_or(deadline, |at| at.min(deadline));
+            let mut messages: Vec<_> = messages
+                .into_iter()
+                .map(|message| updater.relay(message))
+                .collect();
+            if finished {
+                // Retire only the temporary earbud offer.
+                messages.extend(updater.fail(Failure::Cancelled));
+            }
+            messages
+        })
+    }
+
+    pub(crate) fn case_added(&mut self, now: Instant) -> Vec<Output> {
+        let messages = self.case_step(now, case::Case::begin);
+        if self.status().is_active() {
+            self.limit = Some(now + Duration::from_secs(30 * 60));
+            self.deadline = now + WATCHDOG;
+        }
+        messages
+    }
+
+    pub(crate) fn case_message(&mut self, bytes: &[u8], now: Instant) -> Vec<Output> {
+        self.case_step(now, |case| case.received(bytes))
+    }
+
+    pub(crate) fn case_ticket(
+        &mut self,
+        request: &Arc<Request>,
+        ticket: Option<Vec<u8>>,
+        now: Instant,
+    ) -> Vec<Output> {
+        if !self.case.as_ref().is_some_and(|case| case.expects(request)) {
+            return Vec::new();
+        }
+        self.case_step(now, |case| case.signed(request, ticket))
     }
 
     /// The watchdog's next deadline, never past a probe's end; held data
@@ -405,6 +520,10 @@ impl Updater {
     /// UARP may not be sent any more (the session dropped, the primary
     /// changes): wait for it, a few times.
     pub fn down(&mut self, now: Instant) -> Vec<Output> {
+        if self.case.is_some() && self.status().is_active() {
+            self.transport = Transport::Lost;
+            return self.change(|updater| updater.fail(Failure::Lost));
+        }
         if !self.status().is_active() {
             self.transport = Transport::Lost;
             return Vec::new();
@@ -424,6 +543,17 @@ impl Updater {
 
     /// A message from the pods.
     pub fn received(&mut self, message: &[u8], now: Instant) -> Vec<Output> {
+        if self.case.is_some() && self.status().is_active() && message.starts_with(&[0, 0x0d]) {
+            if message.len() != 36
+                || message[2..4] != [0, 30]
+                || message[6..] != self.package.offer(ASSET).encode(0)[6..]
+            {
+                return self.cancel();
+            }
+            if let Some(case) = &mut self.case {
+                case.acknowledge();
+            }
+        }
         let Some(received) = Received::parse(message) else {
             tracing::warn!(
                 len = message.len(),
@@ -454,6 +584,11 @@ impl Updater {
                 let ack = self.encode(Message::ProcessingAck { asset, flags });
                 let outcome = Processing::of(flags);
                 tracing::info!(asset, ?outcome, "firmware update: processing notification");
+                if active && asset == ASSET && self.case.is_some() {
+                    return std::iter::once(ack)
+                        .chain(self.fail(Failure::Lost))
+                        .collect();
+                }
                 self.phase = match (asset, outcome, active) {
                     (ASSET, Processing::Staged, true) => Phase::Staged,
                     (ASSET, Processing::Rejected(rejection, reason), true) => {
@@ -477,7 +612,8 @@ impl Updater {
     fn serve(&mut self, asset: u16, offset: u32, length: u16, now: Instant) -> Option<Vec<u8>> {
         let ftab = self.package.ftab();
         let cap = ftab.start + (ftab.end - ftab.start) / 100 * PROBE_CAP;
-        if let (Goal::ProbeCase, ASSET, true) = (self.goal, asset, offset >= cap) {
+        let probing = !matches!(self.goal, Goal::Install);
+        if probing && asset == ASSET && offset >= cap {
             if !self.holding {
                 tracing::info!(offset, "case probe: holding, nothing more served");
                 self.holding = true;
@@ -486,8 +622,15 @@ impl Updater {
             return None;
         }
         let id = self.take_id();
+        let available = if probing {
+            u16::try_from(cap.saturating_sub(offset)).unwrap_or(MAX_DATA)
+        } else {
+            MAX_DATA
+        };
         let data = match asset {
-            ASSET => self.package.read(offset, length.min(MAX_DATA)),
+            ASSET => self
+                .package
+                .read(offset, length.min(MAX_DATA).min(available)),
             _ => None,
         };
         let Some(data) = data else {
@@ -516,7 +659,9 @@ impl Updater {
             tracing::info!(offset, length, "firmware update: the pods started pulling");
             self.phase = Phase::Transferring;
         }
-        self.deadline = watched(self.limit, self.holding, now + WATCHDOG);
+        if self.case.is_none() || !self.holding {
+            self.deadline = watched(self.limit, self.holding, now + WATCHDOG);
+        }
         self.drops = 0;
         Some(
             Message::DataResponse {
@@ -533,6 +678,9 @@ impl Updater {
     /// The watchdog: nothing asked for in time (rescinded), or the
     /// transport stayed down.
     pub fn tick(&mut self, now: Instant) -> Vec<Output> {
+        if self.case.as_ref().is_some_and(|case| case.staged()) {
+            return self.case_step(now, case::Case::apply);
+        }
         if let Some(at) = self.answer_by
             && self.status().is_active()
             && now >= at
@@ -584,8 +732,28 @@ impl Updater {
     /// Rescind (when the transport's up) and fail.
     fn fail(&mut self, failure: Failure) -> Vec<Vec<u8>> {
         self.phase = Phase::Failed(failure);
+        let withdraw = self
+            .case
+            .as_mut()
+            .filter(|case| case.active())
+            .and_then(|case| {
+                let withdraw = case.withdraw();
+                case.failed(match failure {
+                    Failure::Lost => "case connection lost",
+                    Failure::Cancelled => "case update cancelled",
+                    _ => "case update timed out",
+                });
+                withdraw
+            });
         match self.transport {
-            Transport::Up => vec![self.encode(Message::Rescind { asset: ASSET })],
+            Transport::Up => {
+                let mut messages = Vec::new();
+                if let Some(inner) = withdraw {
+                    messages.push(self.relay(inner));
+                }
+                messages.push(self.encode(Message::Rescind { asset: ASSET }));
+                messages
+            }
             Transport::Opening | Transport::Lost => Vec::new(),
         }
     }
@@ -988,9 +1156,6 @@ mod tests {
         assert_eq!(check(&worn, release), Err(Refusal::NotInCase));
         let unplugged = state(EarStatus::InCase, ChargingStatus::Discharging, OLD);
         assert_eq!(check(&unplugged, release), Ok(()), "the pods defer, not us");
-        let mut pro_3 = ready.clone();
-        pro_3.firmware.model = Some("A3064".into());
-        assert_eq!(check(&pro_3, release), Err(Refusal::Unsupported));
         let same = state(
             EarStatus::InCase,
             ChargingStatus::Charging,
@@ -1009,5 +1174,38 @@ mod tests {
         let mut unknown = ready;
         unknown.firmware.reported = None;
         assert_eq!(check(&unknown, release), Err(Refusal::VersionUnknown));
+    }
+
+    #[test]
+    fn both_pro_3_primaries_take_only_the_earbud_package() {
+        let mut pods = state(
+            EarStatus::InCase,
+            ChargingStatus::Charging,
+            "81.2675000075000000.6589",
+        );
+        let release = |model: &str, sha256| Release {
+            version: "9.1.47".parse().unwrap(),
+            build: "9B47".into(),
+            package: Some(crate::firmware::Asset {
+                model: model.into(),
+                url: String::new(),
+                sha256,
+            }),
+            id: Some(crate::firmware::BuildId::new("3431046004000000", "29")),
+        };
+        let buds = release("A3064", Some([1; 32]));
+        for model in ["A3048", "A3056", "A3065"] {
+            pods.firmware.model = Some(model.into());
+            assert_eq!(check(&pods, &buds), Err(Refusal::Unsupported));
+        }
+        for primary in ["A3063", "A3064"] {
+            pods.firmware.model = Some(primary.into());
+            assert_eq!(check(&pods, &buds), Ok(()));
+            for other in [release("A3122", Some([2; 32])), release("A3064", None)] {
+                assert_eq!(check(&pods, &other), Err(Refusal::Unsupported));
+            }
+        }
+        pods.firmware.reported = Some("91.3431046004000000.29".into());
+        assert_eq!(check(&pods, &buds), Err(Refusal::NotNewer));
     }
 }

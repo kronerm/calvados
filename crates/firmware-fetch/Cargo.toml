@@ -10,9 +10,13 @@ publish.workspace = true
 
 [dependencies]
 anyhow = "1"
-plist = { version = "1.10", default-features = false }
+hex = "0.4"
+# Read the TSS reply as events so a duplicate ticket cannot replace the first.
+plist = { version = "~1.10", default-features = false, features = ["enable_unstable_features_that_may_break_with_minor_version_bumps"] }
 protocol = { path = "../protocol" }
+sha2 = "0.10"
 tracing = "0.1"
 ureq = { version = "3", default-features = false, features = ["rustls"] }
+uuid = { version = "1", features = ["v4"] }
 # The firmware asset; pure Rust inflate.
 zip = { version = "8.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }

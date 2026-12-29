@@ -166,19 +166,20 @@ calvados set noise anc|transparency|adaptive|next
 calvados set cycle anc,transparency,adaptive   # press and hold's modes
 calvados set pod <setting> <value>|toggle      # e.g. conversation-awareness on
 calvados rename <name>
-calvados firmware status|update|cancel
+calvados firmware status|update|cancel|try-probe-case|update-case
 ```
 
 ## Updating the AirPods' firmware
 
-When Apple has newer firmware, the panel and the notification say so and
-offer **Update**.
+On AirPods Pro 2 (USB-C) and Pro 3 (A3063 or A3064), the panel and the
+notification offer **Update** when Apple has newer firmware. On a Pro 3
+reporting A3065, only the catalog check is enabled.
 
-1. Put both buds in the case, plug it in, keep the lid open. Your other
-   calvados devices can stay connected; turn off Bluetooth on any iPhone
-   or Mac nearby.
+1. Charge both buds and the case. Put the buds in the case, plug it in
+   and keep the lid open. Your other calvados devices can stay connected.
+   Turn off Bluetooth on any iPhone or Mac nearby.
 2. Tap **Update** (or `calvados firmware update`). It downloads the
-   firmware from Apple and sends it: about 5 minutes, until it says
+   firmware from Apple and sends it in about 5–8 minutes, until it says
    "Staged: close the lid".
 3. Close the lid and leave the case plugged in for about 30 minutes: the
    case installs it on both buds.
@@ -192,16 +193,38 @@ shows the progress meanwhile.
 
 **How safe is it?** The AirPods only accept Apple-signed firmware newer
 than what they run, and install it themselves, as they do from an iPhone.
-It was done from Linux (9.0.348 to 9.1.47); the phone runs the same code.
+It was done from Linux on Pro 2 (9.0.348 to 9.1.47) and Pro 3 (8.1.34
+to 9.1.47). The phone runs the same code.
 Still, if an update goes wrong, only Apple can fix it.
 
-**The case isn't updated.** Its firmware is in the same package but is
-never offered. A case on firmware before 9.0 can be updated only by an
-iPhone or Mac that has the AirPods in Find My; from 9.0 on it can be
-reached through the buds, which calvados doesn't do yet. To see the
+**The case is separate.** On Pro 2, its firmware is in the buds'
+package. Calvados can read the case's version through the buds from
+9.0 on. An older Pro 2 case can be updated only by an iPhone or Mac
+that has the AirPods in Find My. To see the
 case's version, plug it into a computer: `lsusb -v -d 05ac:139e | grep
 bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 (7.1 to 8.1).
+
+### Pro 3 charging case (A3122, Linux, experimental)
+
+Check the [case model](https://support.apple.com/en-us/109525) yourself.
+The relay may report just "AirPods Charging Case". This needs A3063 or
+A3064 buds already on the latest release and a newer A3122 package for
+that same build. The case asks for a ticket. To get it, calvados sends
+the case identifier (ECID), nonce hash and firmware measurements to
+Apple, which sees your IP address. Acknowledging a diagnostic report
+may also clear it on the case.
+
+1. Charge both buds and the case. Disconnect other hosts, put both buds
+   inside, plug the case into USB-C and keep the lid open.
+2. Run `calvados firmware update-case`. Type `A3122` to confirm the
+   model and agree to the request. Close the lid **when prompted**.
+   Leave it closed and plugged in. Quitting the command leaves the daemon
+   running. Check progress with `calvados firmware status` or use
+   `calvados firmware cancel` to stop before Apply.
+3. If the case accepts Apply, give it 30 minutes. Reopen it and check
+   the running version with `calvados firmware try-probe-case` and the
+   [logs](#logs). Check it before retrying if the connection dropped.
 
 ## Logs
 
@@ -228,6 +251,7 @@ bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 - [pods] (MIT): the microphone over AACP and its AAC-ELD decoder, which
   calvados builds in.
 - [uarp-dump], [ftab-dump], [linden/uarp]: the firmware's container formats.
+- [libtatsu]: the fields in the Rose signing request.
 - [Tabler Icons] (MIT): the icons.
 
 [LibrePods]: https://github.com/librepods-org/librepods
@@ -236,6 +260,7 @@ bcdDevice` shows `5a.00` or higher from 9.0 on, `47.xx` to `51.xx` before
 [uarp-dump]: https://github.com/19h/uarp-dump
 [ftab-dump]: https://github.com/19h/ftab-dump
 [linden/uarp]: https://github.com/linden/uarp
+[libtatsu]: https://github.com/libimobiledevice/libtatsu
 [Tabler Icons]: https://tabler.io/icons
 
 The firmware research: [`docs/firmware.md`](docs/firmware.md).

@@ -51,9 +51,9 @@ fn wire_buds(buds: Buds) -> Vec<WireComponent> {
 }
 
 /// `Update`: state (empty without one, else `downloading`, `offered`,
-/// `deferred`, `transferring`, `interrupted`, `staged`, `done`, `failed`),
-/// percent of the transfer, detail (the failure's reason, or the version
-/// done).
+/// `deferred`, `transferring`, `interrupted`, `staged`, `done`, `failed`,
+/// `case`, `case-accepted`), percent of the transfer, detail (the failure's
+/// reason, the version done or what the case is doing).
 pub type WireUpdate = (String, u8, String);
 
 /// `PeerUpdate`: the updating host's address, then as [`WireUpdate`].
@@ -98,7 +98,10 @@ impl Status {
         };
         Self {
             // Also while the pods are away: an interrupted update waits.
-            update: wire_update(engine.update_status()),
+            update: engine.case_status().map_or_else(
+                || wire_update(engine.update_status()),
+                |(state, detail)| (state.to_owned(), 0, detail.to_owned()),
+            ),
             auto_switch: settings.auto_switch,
             auto_connect: settings.auto_connect,
             ..session
@@ -126,8 +129,9 @@ impl Status {
                 .collect(),
             firmware: display::firmware(&state.firmware).unwrap_or_default(),
             latest_firmware: latest.map(Release::to_string).unwrap_or_default(),
-            firmware_update: update::supported(&state.firmware)
-                && latest.is_some_and(|latest| latest.is_newer_than(&state.firmware)),
+            firmware_update: latest.is_some_and(|latest| {
+                update::supported(&state.firmware, latest) && latest.is_newer_than(&state.firmware)
+            }),
             peer_update: state
                 .peer_update
                 .map_or_else(WirePeerUpdate::default, |peer| {
@@ -147,6 +151,18 @@ impl Status {
 struct CalvadosService(Arc<Daemon>);
 
 impl CalvadosService {
+    async fn start(&self, goal: Goal) -> zbus::fdo::Result<()> {
+        let (reply, answer) = oneshot::channel();
+        self.0
+            .inputs
+            .send(Input::StartUpdate(goal, reply))
+            .map_err(|_| stopping())?;
+        answer
+            .await
+            .map_err(|_| stopping())?
+            .map_err(zbus::fdo::Error::Failed)
+    }
+
     fn snapshot(&self) -> Status {
         self.0.status.borrow().clone()
     }
@@ -326,32 +342,30 @@ impl CalvadosService {
     /// the case does once the lid closes.
     async fn start_update(&self) -> zbus::fdo::Result<()> {
         tracing::info!("D-Bus: start the firmware update");
-        let (reply, answer) = oneshot::channel();
-        self.0
-            .inputs
-            .send(Input::StartUpdate(Goal::Install, reply))
-            .map_err(|_| stopping())?;
-        answer
-            .await
-            .map_err(|_| stopping())?
-            .map_err(zbus::fdo::Error::Failed)
+        self.start(Goal::Install).await
+    }
+
+    /// Ask the user first. Apple's signing service gets the case identifier
+    /// and sees the host's IP address.
+    async fn update_case(
+        &self,
+        confirmed_model: &str,
+        send_identifier_to_apple: bool,
+    ) -> zbus::fdo::Result<()> {
+        if confirmed_model != "A3122" || !send_identifier_to_apple {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "confirm A3122 and sending its identifier to Apple".into(),
+            ));
+        }
+        self.start(Goal::InstallCase).await
     }
 
     /// Offer `LatestFirmware` only to hold the pods across a lid close, so
     /// the case tunnels through the primary and is asked its version. Never
-    /// staged; withdrawn once the case answers, or after 3 minutes. Needs a
-    /// release newer than what the buds run, like `StartUpdate`.
+    /// staged; withdrawn once the case answers, or after 3 minutes.
     async fn try_probe_case(&self) -> zbus::fdo::Result<()> {
         tracing::info!("D-Bus: probe the case");
-        let (reply, answer) = oneshot::channel();
-        self.0
-            .inputs
-            .send(Input::StartUpdate(Goal::ProbeCase, reply))
-            .map_err(|_| stopping())?;
-        answer
-            .await
-            .map_err(|_| stopping())?
-            .map_err(zbus::fdo::Error::Failed)
+        self.start(Goal::ProbeCase).await
     }
 
     /// Withdraw the offer; what was transferred is dropped.

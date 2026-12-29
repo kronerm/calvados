@@ -192,6 +192,15 @@ impl Firmware {
     }
 }
 
+/// One distribution. Several models have the same build name.
+#[derive(Debug, Clone)]
+#[cfg_attr(test, derive(PartialEq, Eq))]
+pub struct Asset {
+    pub model: String,
+    pub url: String,
+    pub sha256: Option<[u8; 32]>,
+}
+
 /// The catalog's current release.
 #[derive(Debug, Clone)]
 #[cfg_attr(test, derive(PartialEq, Eq))]
@@ -200,7 +209,7 @@ pub struct Release {
     /// E.g. `9A348`.
     pub build: String,
     /// The asset's zip (`AssetData/Firmware.acsw/firmware.uarp` inside).
-    pub package: Option<String>,
+    pub package: Option<Asset>,
     /// From the package's `version.plist`, when it could be read.
     pub id: Option<BuildId>,
 }

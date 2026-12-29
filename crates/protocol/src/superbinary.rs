@@ -7,8 +7,10 @@ use std::ops::Range;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::firmware::ExactVersion;
+use crate::firmware::{Asset, ExactVersion};
 use crate::uarp::Message;
+
+pub mod rap;
 
 /// Format, header length, binary length, version (4 × u32), metadata
 /// (offset, length), payload headers (offset, length).
@@ -25,10 +27,13 @@ const DIGEST: u32 = 0xCCD2_8107;
 /// A checked SuperBinary, ready to offer.
 pub struct Package {
     bytes: Vec<u8>,
+    /// From the checked archive. The buds and case can share a build,
+    /// a length and even the same ROSE payload.
+    pub(crate) model: Option<String>,
     version: ExactVersion,
     /// The header's binary length: what's offered and served.
     length: u32,
-    payloads: u16,
+    payloads: Vec<Payload>,
     /// `FTAB`'s data.
     ftab: Range<u32>,
     /// Where `FTAB`'s payload header starts.
@@ -41,7 +46,7 @@ impl fmt::Debug for Package {
         f.debug_struct("Package")
             .field("version", &self.version)
             .field("length", &self.length)
-            .field("payloads", &self.payloads)
+            .field("payloads", &self.payloads.len())
             .field("ftab", &self.ftab)
             .finish_non_exhaustive()
     }
@@ -58,6 +63,7 @@ pub enum PackageError {
     Length(u32),
     /// A range past the binary length.
     Range(&'static str),
+    PayloadHeaders,
     MetadataTlv,
     NoFtab,
     NoDigest,
@@ -72,6 +78,7 @@ impl fmt::Display for PackageError {
             Self::HeaderLength(len) => write!(f, "header length {len:#x}, not 0x2c"),
             Self::Length(len) => write!(f, "binary length {len} past the file's end"),
             Self::Range(what) => write!(f, "{what} past the binary's end"),
+            Self::PayloadHeaders => f.write_str("invalid payload header table"),
             Self::MetadataTlv => f.write_str("a metadata entry past its range"),
             Self::NoFtab => f.write_str("no FTAB payload"),
             Self::NoDigest => f.write_str("FTAB has no SHA-256"),
@@ -139,10 +146,9 @@ fn tlvs(metadata: &[u8]) -> Result<Vec<(u32, &[u8])>, PackageError> {
 }
 
 impl Package {
-    /// Check `bytes` (a whole `firmware.uarp`) as the pods would, and
-    /// `FTAB` against its digest.
-    pub fn parse(bytes: Vec<u8>) -> Result<Self, PackageError> {
-        let word = |at| be32(&bytes, at).ok_or(PackageError::TooShort);
+    /// The same envelope carries both the stock image and the case's request.
+    fn headers(bytes: &[u8]) -> Result<(u32, Vec<Payload>), PackageError> {
+        let word = |at| be32(bytes, at).ok_or(PackageError::TooShort);
         let format = word(0)?;
         if format > MAX_FORMAT {
             return Err(PackageError::Format(format));
@@ -155,24 +161,52 @@ impl Package {
         if usize::try_from(length).map_or(true, |len| len > bytes.len()) || length < HEADER_LEN {
             return Err(PackageError::Length(length));
         }
-        let version =
-            ExactVersion::from_be_bytes(bytes[12..].first_chunk().ok_or(PackageError::TooShort)?);
-        range(&bytes, 28, length, "metadata")?;
-        let headers = range(&bytes, 36, length, "payload headers")?;
+        range(bytes, 28, length, "metadata")?;
+        let headers = range(bytes, 36, length, "payload headers")?;
+        let size = headers.end - headers.start;
+        if !size.is_multiple_of(PAYLOAD_HEADER_LEN) {
+            return Err(PackageError::PayloadHeaders);
+        }
+        u16::try_from(size / PAYLOAD_HEADER_LEN).map_err(|_| PackageError::PayloadHeaders)?;
         let payloads = (headers.start..headers.end)
             .step_by(PAYLOAD_HEADER_LEN as usize)
-            .take_while(|at| at + PAYLOAD_HEADER_LEN <= headers.end)
             .map(|at| {
+                if word(at)? != PAYLOAD_HEADER_LEN {
+                    return Err(PackageError::PayloadHeaders);
+                }
                 Ok(Payload {
                     at,
                     tag: bytes[at as usize + 4..at as usize + 8]
                         .try_into()
                         .map_err(|_| PackageError::TooShort)?,
-                    metadata: range(&bytes, at + 24, length, "payload metadata")?,
-                    data: range(&bytes, at + 32, length, "payload data")?,
+                    metadata: range(bytes, at + 24, length, "payload metadata")?,
+                    data: range(bytes, at + 32, length, "payload data")?,
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
+        Ok((length, payloads))
+    }
+
+    pub(crate) fn metrics(bytes: &[u8], count: u16) -> bool {
+        Self::headers(bytes).is_ok_and(|(len, rows)| {
+            len as usize == bytes.len()
+                && rows.len() == count as usize
+                && rows.iter().all(|row| row.tag == *b"MTIC")
+        })
+    }
+
+    pub fn from_asset(bytes: Vec<u8>, asset: &Asset) -> Result<Self, PackageError> {
+        let mut package = Self::parse(bytes)?;
+        package.model = Some(asset.model.clone());
+        Ok(package)
+    }
+
+    /// Check `bytes` (a whole `firmware.uarp`) as the pods would, and
+    /// `FTAB` against its digest.
+    pub fn parse(bytes: Vec<u8>) -> Result<Self, PackageError> {
+        let (length, payloads) = Self::headers(&bytes)?;
+        let version =
+            ExactVersion::from_be_bytes(bytes[12..].first_chunk().ok_or(PackageError::TooShort)?);
         let ftab = payloads
             .iter()
             .find(|payload| payload.tag == FTAB)
@@ -185,12 +219,12 @@ impl Package {
             return Err(PackageError::DigestMismatch);
         }
         Ok(Self {
+            model: None,
             version,
             length,
-            payloads: u16::try_from(payloads.len())
-                .map_err(|_| PackageError::Range("payload count"))?,
             ftab: ftab.data.clone(),
             ftab_header: ftab.at,
+            payloads,
             bytes,
         })
     }
@@ -221,7 +255,7 @@ impl Package {
             asset,
             version: *self.bytes[12..].first_chunk().expect("a checked header"),
             length: self.length,
-            payloads: self.payloads,
+            payloads: self.payloads.len() as u16,
         }
     }
 
@@ -413,6 +447,8 @@ pub(crate) mod tests {
             parse(&set(0x2c + 0x28 + 4, u32::from_be_bytes(*b"STFC"))),
             Some(PackageError::NoFtab)
         );
+        assert!(parse(&set(40, 2 * PAYLOAD_HEADER_LEN + 1)).is_some());
+        assert!(parse(&set(HEADER_LEN as usize, PAYLOAD_HEADER_LEN - 4)).is_some());
         // FTAB's data one byte longer than the binary.
         let ftab_len_at = 0x2c + 0x28 + 36;
         let len = u32::try_from(FTAB_DATA.len()).unwrap();

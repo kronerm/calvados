@@ -131,6 +131,14 @@ pub struct HexDump<'a>(pub &'a [u8]);
 
 impl std::fmt::Debug for HexDump<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A datagram can bundle readings or a case ticket with other frames.
+        for frame in self.0.windows(10) {
+            match frame {
+                [4, 0, 4, 0, 0x17, 0, 0, 0, 16, 0] => return f.write_str("sensor data omitted"),
+                [4, 0, 4, 0, 0x4f, 0, _, _, 0, 0x1b] => return f.write_str("<UARP relay>"),
+                _ => {}
+            }
+        }
         self.0.iter().enumerate().try_for_each(|(i, b)| match i {
             0 => write!(f, "{b:02x}"),
             _ => write!(f, " {b:02x}"),

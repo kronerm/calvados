@@ -5,13 +5,14 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::MacAddress;
 use crate::aacp::{
-    Activity, AudioSource, ControlCommand, ControlId, CrashLog, Cycle, DeviceRole, EarDetection,
-    HandshakeStatus, KeyType, NoiseControlMode, Packet, Routing, RoutingResponse, Uplink,
-    crash_log, uplink,
+    Activity, AudioSource, ChargingStatus, ControlCommand, ControlId, CrashLog, Cycle, DeviceRole,
+    EarDetection, HandshakeStatus, KeyType, NoiseControlMode, Packet, Routing, RoutingResponse,
+    Uplink, crash_log, uplink,
 };
 use crate::ble;
 use crate::firmware::{ExactVersion, Firmware, Release};
@@ -24,6 +25,7 @@ use crate::protocol::{
 use crate::settings::{Setting, Settings};
 use crate::state::DeviceState;
 use crate::superbinary::Package;
+use crate::superbinary::rap::Request;
 use crate::uarp::{self, Message, Received};
 use crate::update::{self, Failure, Goal, Output, Refusal, UpdateStatus, Updater};
 
@@ -340,6 +342,7 @@ impl Session {
             uarp: Uarp {
                 hold: Some(now + UARP_SETTLE),
                 query: VersionQuery::Due,
+                reported: false,
                 id: 0,
             },
             told: None,
@@ -390,6 +393,8 @@ struct Uarp {
     /// frame reaching a bud that isn't primary aborts it).
     hold: Option<Instant>,
     query: VersionQuery,
+    /// Model and build from this primary on this link, never carried over.
+    reported: bool,
     /// For the engine's own messages (the updater counts its own).
     id: u16,
 }
@@ -407,13 +412,21 @@ enum VersionQuery {
 #[derive(Debug)]
 enum Update {
     /// The platform fetches the package for this release.
-    Downloading(Release, Goal),
+    Downloading(Arc<Release>, Goal),
     Running(Updater),
     /// Ended before it ran.
     Failed(Failure),
 }
 
 impl Update {
+    fn for_case(&self) -> bool {
+        match self {
+            Self::Downloading(_, goal) => matches!(goal, Goal::InstallCase),
+            Self::Running(updater) => matches!(updater.goal(), Goal::InstallCase),
+            Self::Failed(_) => false,
+        }
+    }
+
     /// Done or failed (a refusal included): nothing left to resume.
     fn is_over(&self) -> bool {
         matches!(
@@ -529,7 +542,7 @@ impl Engine {
         self.update = self
             .update
             .take()
-            .filter(|update| same && !update.is_over());
+            .filter(|update| same && !update.is_over() && !update.for_case());
         self.link = Link::Up(Session::new(pods, now));
         vec![Effect::Send(handshake())]
     }
@@ -553,6 +566,9 @@ impl Engine {
             }),
         };
         // Nothing to tell anyone without a session.
+        if matches!(self.update, Some(Update::Downloading(_, Goal::InstallCase))) {
+            self.update = Some(Update::Failed(Failure::Lost));
+        }
         if let Some(updater) = self.updater() {
             updater.down(now);
         }
@@ -796,6 +812,8 @@ impl Engine {
         }
         let previous_ears = self.state.ear_detection;
         let previous_primary = self.state.primary_bud;
+        let previous_host = self.state.sole_host();
+        let previous_version = self.state.firmware.exact;
         let was_stowed = self.state.is_stowed();
         let was_in_case = self.state.in_case();
         self.state.apply(&packet);
@@ -899,6 +917,11 @@ impl Engine {
                 Vec::new()
             }
             Packet::PrimaryBud(primary) if previous_primary != Some(primary.bud) => {
+                if previous_primary.is_some()
+                    && let Some(session) = self.session_mut()
+                {
+                    session.uarp.reported = false;
+                }
                 self.primary_changes(now)
             }
             Packet::Uarp(message) => self.uarp_received(&message, now),
@@ -907,7 +930,12 @@ impl Engine {
                 tracing::debug!(body = ?crate::aacp::HexDump(&body), "mic: the pods' answer");
                 Vec::new()
             }
-            Packet::DeviceInformation(_) => self.identify(),
+            Packet::DeviceInformation(info) => {
+                if let Some(session) = self.session_mut() {
+                    session.uarp.reported = info.model.is_some() && info.firmware.is_some();
+                }
+                self.identify()
+            }
             Packet::ConversationAwareness(level) => self.conversation(level),
             Packet::CrashLog(log) => self.crash_log(log),
             Packet::RoutingResponse(RoutingResponse {
@@ -931,6 +959,15 @@ impl Engine {
             }
             _ => Vec::new(),
         };
+        let cancelled = if self.updating_case()
+            && (self.state.sole_host() != previous_host
+                || self.state.firmware.exact != previous_version
+                || !self.case_link())
+        {
+            self.cancel_update()
+        } else {
+            Vec::new()
+        };
         let handoff = self.notify_peers(now);
         let uarp = self.settle_uarp(now);
         let crash_logs = self.ask_crash_logs(now);
@@ -938,6 +975,7 @@ impl Engine {
         learned
             .into_iter()
             .chain(reaction)
+            .chain(cancelled)
             .chain(mic)
             .chain(handoff)
             .chain(uarp)
@@ -1554,6 +1592,53 @@ impl Engine {
         self.update.as_ref().map(Update::status)
     }
 
+    fn updating_case(&self) -> bool {
+        self.update
+            .as_ref()
+            .is_some_and(|update| update.for_case() && update.status().is_active())
+    }
+
+    fn case_link(&self) -> bool {
+        self.session().is_some_and(|session| session.uarp.reported)
+            && matches!(
+                self.state.firmware.model.as_deref(),
+                Some("A3063" | "A3064")
+            )
+            && self.state.primary_bud.is_some()
+            && self.state.sole_host().is_some()
+            && self.state.is_stowed()
+            && matches!(
+                self.state.battery.case.and_then(|c| c.status),
+                Some(ChargingStatus::Charging)
+            )
+            && !self
+                .state
+                .peer_update
+                .is_some_and(|peer| peer.status.is_active())
+    }
+
+    /// The case's status instead of the temporary hold's.
+    pub fn case_status(&self) -> Option<(&'static str, &'static str)> {
+        let Update::Running(updater) = self.update.as_ref()? else {
+            return None;
+        };
+        updater.case_status()
+    }
+
+    /// Take the signing request once, for the current case update only.
+    pub fn case_request(&mut self) -> Option<Arc<Request>> {
+        self.updater()?.case_request()
+    }
+
+    pub fn case_ticket(
+        &mut self,
+        request: &Arc<Request>,
+        ticket: Option<Vec<u8>>,
+        now: Instant,
+    ) -> Vec<Effect> {
+        self.with_updater(|updater| updater.case_ticket(request, ticket, now))
+    }
+
     fn updater(&mut self) -> Option<&mut Updater> {
         match &mut self.update {
             Some(Update::Running(updater)) => Some(updater),
@@ -1574,7 +1659,7 @@ impl Engine {
         &mut self,
         release: Option<Release>,
         goal: Goal,
-    ) -> Result<Vec<Effect>, Refusal> {
+    ) -> Result<(Arc<Release>, Vec<Effect>), Refusal> {
         let release = self.may_update(release, goal).inspect_err(|&refusal| {
             // Shown as the update's status on both UIs, like a failure, when
             // there's something to do about it; not over a running update,
@@ -1585,11 +1670,12 @@ impl Engine {
         })?;
         tracing::info!(%release, ?goal, "firmware update: fetching the package");
         self.latest = Some(release.clone());
-        self.update = Some(Update::Downloading(release, goal));
+        let release = Arc::new(release);
+        self.update = Some(Update::Downloading(release.clone(), goal));
         if let Some(session) = self.session_mut() {
             session.told = None;
         }
-        Ok(self.tell_update(UpdateStatus::Downloading))
+        Ok((release, self.tell_update(UpdateStatus::Downloading)))
     }
 
     fn may_update(&self, release: Option<Release>, goal: Goal) -> Result<Release, Refusal> {
@@ -1614,9 +1700,15 @@ impl Engine {
             Err(Refusal::NotConnected)
         } else if peer_running {
             Err(Refusal::PeerRunning)
+        } else if matches!(goal, Goal::InstallCase)
+            && (!self.case_link()
+                || !self.state.firmware.runs(release)
+                || self.state.firmware.exact != Some(release.version))
+        {
+            Err(Refusal::CaseNotReady)
         } else {
             match (update::check(&self.state, release), goal) {
-                (Err(Refusal::NotNewer), Goal::ProbeCase) => Ok(()),
+                (Err(Refusal::NotNewer), Goal::ProbeCase | Goal::InstallCase) => Ok(()),
                 (checked, _) => checked,
             }
         }
@@ -1624,14 +1716,34 @@ impl Engine {
 
     /// The package [`Engine::prepare_update`] asked for, `None` when it
     /// couldn't be had: checked again, then offered.
-    pub fn package(&mut self, package: Option<Package>, now: Instant) -> Vec<Effect> {
+    pub fn package(
+        &mut self,
+        request: &Arc<Release>,
+        package: Option<Package>,
+        now: Instant,
+    ) -> Vec<Effect> {
+        self.packages(request, package, None, now)
+    }
+
+    pub fn packages(
+        &mut self,
+        request: &Arc<Release>,
+        package: Option<Package>,
+        case: Option<Package>,
+        now: Instant,
+    ) -> Vec<Effect> {
         let Some(Update::Downloading(release, goal)) = &self.update else {
             return Vec::new();
         };
+        // A cancelled download can finish during another pair's update to the same build.
+        if !Arc::ptr_eq(request, release) {
+            return Vec::new();
+        }
         let (release, goal) = (release.clone(), *goal);
         let started = package
             .filter(|package| {
-                let matches = package.version() == release.version;
+                let matches = package.version() == release.version
+                    && package.model.as_ref() == release.package.as_ref().map(|asset| &asset.model);
                 if !matches {
                     tracing::warn!(release = %release, package = %package.version(), "firmware update: not the release's package");
                 }
@@ -1644,16 +1756,26 @@ impl Engine {
                     .map(|()| package)
             })
             .map(|package| match goal {
-                Goal::ProbeCase if self.state.firmware.older_than(&release) != Some(true) => {
+                Goal::ProbeCase | Goal::InstallCase if self.state.firmware.older_than(&release) != Some(true) => {
                     let bumped = package.bumped();
                     tracing::info!(offered = %bumped.version(), "case probe: nothing newer, offering the latest as the next release");
                     bumped
                 }
                 _ => package,
+            })
+            .and_then(|package| {
+                let updater = Updater::new(package, goal, now);
+                match goal {
+                    Goal::InstallCase => case
+                        .filter(|image| image.version() == release.version)
+                        .and_then(|image| updater.with_case(image))
+                        .ok_or(Failure::Download),
+                    _ => Ok(updater),
+                }
             });
         match started {
-            Ok(package) => {
-                self.update = Some(Update::Running(Updater::new(package, goal, now)));
+            Ok(updater) => {
+                self.update = Some(Update::Running(updater));
                 let told = self.tell_update(UpdateStatus::Offered);
                 told.into_iter().chain(self.settle_uarp(now)).collect()
             }
@@ -1830,6 +1952,7 @@ impl Engine {
     /// endpoint (acknowledged, as a controller does), or the update's.
     /// Their own offers (e.g. a dynamic `MTIC` asset) go unanswered.
     fn uarp_received(&mut self, message: &[u8], now: Instant) -> Vec<Effect> {
+        let updating_case = self.updating_case();
         match Received::parse(message) {
             Some(Received::RunningVersion(exact)) => {
                 if let Some(session) = self.session_mut() {
@@ -1847,6 +1970,14 @@ impl Engine {
                 };
                 session.uarp.id = session.uarp.id.wrapping_add(1);
                 let ack = Message::DownstreamAddedAck { id }.encode(session.uarp.id);
+                if updating_case && id == uarp::CASE {
+                    if message.len() != 8 || message[2..4] != [0, 2] {
+                        return self.cancel_update();
+                    }
+                    return std::iter::once(Effect::Send(uarp::frame(&ack)))
+                        .chain(self.with_updater(|updater| updater.case_added(now)))
+                        .collect();
+                }
                 // The case tunnels through the primary only while we hold the
                 // pods across a lid close: ask its version (docs/case.md).
                 let query = (id == uarp::CASE)
@@ -1867,6 +1998,20 @@ impl Engine {
                     .collect()
             }
             Some(Received::Relayed {
+                downstream: uarp::CASE,
+                message: inner,
+            }) if updating_case => {
+                if !self.uarp_ready(now) || message.len() != inner.len() + 8 {
+                    return self.cancel_update();
+                }
+                self.with_updater(|updater| updater.case_message(inner, now))
+            }
+            Some(Received::Other { kind: 0x19 })
+                if updating_case && message.get(6..8) == Some(&uarp::CASE.to_be_bytes()) =>
+            {
+                self.cancel_update()
+            }
+            Some(Received::Relayed {
                 downstream,
                 message,
             }) => {
@@ -1875,12 +2020,7 @@ impl Engine {
                     Some(Received::RunningVersion(exact)) if downstream == uarp::CASE => {
                         tracing::info!(%exact, "UARP: the case's firmware");
                     }
-                    received => tracing::info!(
-                        downstream,
-                        ?received,
-                        message = ?crate::aacp::HexDump(message),
-                        "UARP: from downstream"
-                    ),
+                    _ => tracing::debug!(downstream, len = message.len(), "UARP: from downstream"),
                 }
                 // The version query's last answer ends a probe.
                 let answered = matches!(
@@ -3513,8 +3653,8 @@ mod tests {
         }
 
         fn running(e: &mut Engine) {
-            e.prepare_update(release(), Goal::Install).unwrap();
-            let fx = e.package(Some(package()), later());
+            let (request, _) = e.prepare_update(release(), Goal::Install).unwrap();
+            let fx = e.package(&request, Some(package()), later());
             assert_eq!(told(&fx), [News::Update(UpdateStatus::Offered)]);
             assert_eq!(kinds(&fx), [0x00, 0x01, 0x05], "offered at once");
         }
@@ -3570,9 +3710,9 @@ mod tests {
         #[test]
         fn a_case_probe_ends_once_the_case_answered() {
             let mut e = ready();
-            e.prepare_update(release(), Goal::ProbeCase).unwrap();
+            let (request, _) = e.prepare_update(release(), Goal::ProbeCase).unwrap();
             assert_eq!(
-                kinds(&e.package(Some(package()), later())),
+                kinds(&e.package(&request, Some(package()), later())),
                 [0x00, 0x01, 0x05]
             );
             from_pods(&mut e, 0x17, &[0, 1], later());
@@ -3591,6 +3731,64 @@ mod tests {
         }
 
         #[test]
+        fn a_case_update_needs_this_primary_and_external_power() {
+            use crate::aacp::device_information::DeviceInformation;
+            use crate::firmware::{Asset, BuildId};
+
+            let mut e = ready();
+            feed(&mut e, LOCAL_ALONE);
+            let mut latest = release().unwrap();
+            latest.package = Some(Asset {
+                url: String::new(),
+                model: "A3064".into(),
+                sha256: Some([1; 32]),
+            });
+            latest.id = Some(BuildId::new("12", "34"));
+            e.release_known(latest.clone());
+            let start = |e: &mut Engine| e.prepare_update(Some(latest.clone()), Goal::InstallCase);
+            let report = |model: &str| {
+                Packet::DeviceInformation(DeviceInformation {
+                    model: Some(model.into()),
+                    firmware: Some("90.12.34".into()),
+                    name: None,
+                })
+            };
+            for model in ["A3048", "A3056", "A3065"] {
+                e.handle(report(model), later());
+                assert!(start(&mut e).is_err());
+            }
+            e.handle(report("A3064"), later());
+            let _ = start(&mut e).unwrap();
+            e.handle(Packet::ConnectedDevices(vec![mac(PEER)]), later());
+            assert_eq!(
+                e.update_status(),
+                Some(UpdateStatus::Failed(Failure::Cancelled))
+            );
+            feed(&mut e, LOCAL_ALONE);
+            let (request, _) = start(&mut e).unwrap();
+            e.handle(
+                Packet::Battery(vec![BatteryInfo::new(
+                    BatteryComponent::Case,
+                    100,
+                    ChargingStatus::Discharging,
+                )]),
+                later(),
+            );
+            assert!(
+                e.packages(&request, Some(package()), Some(package()), later())
+                    .is_empty()
+            );
+            assert_eq!(start(&mut e).err(), Some(Refusal::CaseNotReady));
+            settle(&mut e, later());
+            e.disconnected(later());
+            e.connected(mac(PODS), later());
+            e.handle(Packet::HandshakeAck(HandshakeStatus::Accepted), later());
+            feed(&mut e, LOCAL_ALONE);
+            settle(&mut e, later());
+            assert_eq!(start(&mut e).err(), Some(Refusal::CaseNotReady));
+        }
+
+        #[test]
         fn a_case_probe_offers_the_latest_as_the_next_release() {
             let mut e = ready();
             e.state.firmware.exact = "9.0.348".parse().ok();
@@ -3598,8 +3796,8 @@ mod tests {
                 e.prepare_update(release(), Goal::Install).err(),
                 Some(Refusal::NotNewer)
             );
-            e.prepare_update(release(), Goal::ProbeCase).unwrap();
-            let offer = uarp(&e.package(Some(package()), later()))
+            let (request, _) = e.prepare_update(release(), Goal::ProbeCase).unwrap();
+            let offer = uarp(&e.package(&request, Some(package()), later()))
                 .into_iter()
                 .find(|message| message[1] == 0x05)
                 .unwrap();
@@ -3713,7 +3911,7 @@ mod tests {
                 Err(Refusal::NotConnected)
             );
             let mut e = ready();
-            let fx = e.prepare_update(release(), Goal::Install).unwrap();
+            let (_, fx) = e.prepare_update(release(), Goal::Install).unwrap();
             assert_eq!(told(&fx), [News::Update(UpdateStatus::Downloading)]);
             assert_eq!(
                 e.prepare_update(release(), Goal::Install),
@@ -3848,33 +4046,42 @@ mod tests {
             );
             // Cancelled while downloading: the package comes to nothing.
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
+            let (old, _) = e.prepare_update(release(), Goal::Install).unwrap();
             e.cancel_update();
-            assert_eq!(e.package(Some(package()), later()), []);
+            assert_eq!(e.package(&old, Some(package()), later()), []);
+            let (retry, _) = e.prepare_update(release(), Goal::Install).unwrap();
+            assert!(e.package(&old, None, later()).is_empty());
+            assert!(e.package(&old, Some(package()), later()).is_empty());
+            assert_eq!(e.update_status(), Some(UpdateStatus::Downloading));
+            assert_eq!(
+                kinds(&e.package(&retry, Some(package()), later())),
+                [0, 1, 5]
+            );
         }
 
         #[test]
         fn a_package_is_checked_again() {
             let mut e = ready();
-            e.prepare_update(release_of("9.0.349"), Goal::Install)
+            let (request, _) = e
+                .prepare_update(release_of("9.0.349"), Goal::Install)
                 .unwrap();
-            e.package(Some(package()), later());
+            e.package(&request, Some(package()), later());
             assert_eq!(
                 e.update_status(),
                 Some(UpdateStatus::Failed(Failure::Download)),
                 "not the release's"
             );
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
+            let (request, _) = e.prepare_update(release(), Goal::Install).unwrap();
             e.state.firmware.exact = "9.0.348".parse().ok();
-            e.package(Some(package()), later());
+            e.package(&request, Some(package()), later());
             assert_eq!(
                 e.update_status(),
                 Some(UpdateStatus::Failed(Failure::Refused(Refusal::NotNewer)))
             );
             let mut e = ready();
-            e.prepare_update(release(), Goal::Install).unwrap();
-            let fx = e.package(None, later());
+            let (request, _) = e.prepare_update(release(), Goal::Install).unwrap();
+            let fx = e.package(&request, None, later());
             assert_eq!(
                 told(&fx),
                 [News::Update(UpdateStatus::Failed(Failure::Download))]

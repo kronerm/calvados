@@ -63,7 +63,6 @@ struct Daemon {
 }
 
 /// What the D-Bus object and the presence monitor tell the loop.
-#[derive(Debug)]
 enum Input {
     Set(Setting, bool),
     /// Takes effect once the pods echo it back.
@@ -85,7 +84,8 @@ enum Input {
     Pod(PodSetting, u8),
     Rename(String),
     /// The release's package for the update, `None` when it couldn't be had.
-    Package(Option<Package>),
+    Package(Arc<Release>, Option<Package>, Option<Package>),
+    Ticket(Arc<protocol::superbinary::rap::Request>, Option<Vec<u8>>),
 }
 
 impl Daemon {
@@ -287,7 +287,7 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                         .into_iter()
                         .inspect(|packet| match packet {
                             // 33 a second.
-                            Packet::Uplink(Uplink::Audio(_)) => {}
+                            Packet::Uplink(Uplink::Audio(_)) | Packet::Uarp(_) => {}
                             packet => tracing::debug!(?packet, "rx"),
                         })
                         .flat_map(|packet| engine.handle(packet, now))
@@ -320,33 +320,32 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                     known.unwrap_or_default()
                 }
                 Input::StartUpdate(goal, reply) => {
-                    let release = engine
+                    let latest = engine
                         .state()
                         .firmware
                         .model
                         .as_deref()
-                        .and_then(|model| catalog.latest(model))
-                        .cloned();
-                    let prepared = engine.prepare_update(release.clone(), goal);
-                    let (answer, effects) = match (prepared, release) {
-                        (Ok(effects), Some(release)) => {
-                            catalog.fetch_package(release, &daemon.inputs);
+                        .and_then(|model| catalog.latest(model));
+                    let (answer, effects) = match engine.prepare_update(latest.cloned(), goal) {
+                        Ok((release, effects)) => {
+                            catalog.fetch_package(release, goal, &daemon.inputs);
                             (Ok(()), effects)
                         }
-                        (Ok(effects), None) => (Ok(()), effects),
-                        (Err(refusal), _) => {
+                        Err(refusal) => {
                             tracing::info!(%refusal, "firmware update refused");
                             (Err(refusal.to_string()), Vec::new())
                         }
                     };
-                    // The caller may have given up waiting.
+                    // The caller reads Update as soon as the method returns.
+                    daemon.publish(Status::of(&engine, latest));
                     let _ = reply.send(answer);
                     effects
                 }
                 Input::CancelUpdate => engine.cancel_update(),
                 Input::Pod(setting, raw) => engine.set_pod(setting, raw),
                 Input::Rename(name) => engine.rename(&name),
-                Input::Package(package) => engine.package(package, Instant::now()),
+                Input::Package(request, package, case) => engine.packages(&request, package, case, Instant::now()),
+                Input::Ticket(request, ticket) => engine.case_ticket(&request, ticket, Instant::now()),
             },
             Ok(()) = recording.changed() => {
                 let recording = *recording.borrow_and_update();
@@ -366,6 +365,16 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                 aacp.down(daemon, &mut engine, &e);
                 break;
             }
+        }
+        if let Some(request) = engine.case_request() {
+            let request = Arc::downgrade(&request);
+            let inputs = daemon.inputs.clone();
+            tokio::task::spawn_blocking(move || {
+                if let Some(request) = request.upgrade() {
+                    let ticket = firmware_fetch::ticket(&request);
+                    let _ = inputs.send(Input::Ticket(request, ticket));
+                }
+            });
         }
         if let Some(session) = aacp.session_mut().filter(|session| session.unsettled)
             && engine.state().audio_source.is_some()
