@@ -115,6 +115,15 @@ whether an update works on battery.
 
 [wsl-case]: https://github.com/kronerm/calvados/pull/2#issuecomment-8102220850
 
+### AirPods 4 with ANC, case version read (Dec 29, 2026)
+
+With the right bud (A3055) as primary and both buds docked, I saw
+downstream ID 2 with the lid open. Discovery returned status 0. At lid
+close the bud announced ID 1. On that endpoint, tag 2 returned
+`Wireless Charging Case`, tag 5 `9.1.47.0`, tag 6 `0.0.0.0` and tag 8
+error 0/0. I didn't identify the case model number or send a firmware
+offer. The order of announcements alone doesn't identify the case.
+
 ## Calvados (controller side)
 
 `protocol::{uarp, superbinary, update}` and the engine (AGENTS.md has the
