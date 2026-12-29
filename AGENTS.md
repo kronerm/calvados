@@ -585,13 +585,12 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   `Effect::RouteAudio`. With `off` the laptop keeps the link but can't pull
   the audio from the phone. `off` is set with `save`, `a2dp-sink` without,
   so WirePlumber remembers `off` and later connects start that way. The
-  `bluez_card.*` devices' profile params are subscribed (the active profile,
-  not the list), and the list (with availability) is enumerated whenever
-  they change; for 10 s after a request every change is corrected (the
-  card appears after BlueZ connects, then WirePlumber restores a remembered
-  profile), and after that the requested profile is selected again whenever
-  it becomes available again (a BlueZ-aborted start once left the card on
-  `off` for good). On `Effect::RestartStream` (the stream check, below) the
+  daemon subscribes to each `bluez_card.*` device's active profile and
+  profile list. For 10 s from when the requested profile can first be set,
+  it corrects changes (WirePlumber restores a remembered profile). After
+  that, only that profile becoming available again on that card triggers
+  a correction. The request is forgotten when the session ends.
+  On `Effect::RestartStream` (the stream check, below) the
   `bluez_output.*` node gets a `Suspend` command and, streams being linked,
   starts again at once. It also publishes the PIDs of running
   `Stream/Output/Audio` nodes (`Streams`, a `watch`; `None` until

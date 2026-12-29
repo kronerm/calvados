@@ -236,6 +236,7 @@ impl<'a> Aacp<'a> {
             Self::Attaching(_) => tracing::info!("attaching failed: {reason:#}"),
             Self::Up(_) => {
                 tracing::info!("AACP connection ended: {reason:#}");
+                daemon.audio.clear_profile();
                 engine.disconnected(Instant::now());
             }
         }
