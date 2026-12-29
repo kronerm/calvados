@@ -207,7 +207,8 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   `7.1.21` when exact, else `7.1 (6663)`, else the raw string. The catalog
   side is `firmware-fetch`'s `catalog`: `url`, `models` (a product's models,
   served one first: AirPods Pro 2 USB-C asks A3048, the case A2968, then
-  A3047, which gets a 403; the Pro 3's buds A3064, then A3063, a 403 too;
+  A3047, which gets a 403; Pro 3 asks A3064 then A3063, AirPods 4 with
+  ANC asks A3056 then A3055 (the latter in each pair gets a 403);
   an unknown model only itself) and `parse` (the `plist` crate; the newest
   of `Assets`: `FirmwareVersionMajor`/`Minor`/`Release`, `Build`; the Pro
   3's entry has the pods' own form there, major 91 and a source version as

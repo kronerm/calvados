@@ -9,6 +9,8 @@ const PRODUCTS: &[&[&str]] = &[
     &["A3048", "A2968", "A3047"],
     // AirPods Pro 3's buds: A3063 gets a 403 (PR #2).
     &["A3064", "A3063"],
+    // AirPods 4 with ANC: the right bud (A3055) gets a 403.
+    &["A3056", "A3055"],
 ];
 
 /// The models to ask the catalog for, in order, for pods reporting `model`
@@ -78,6 +80,9 @@ mod tests {
     fn a_product_asks_its_served_models_first() {
         assert_eq!(models("A3047"), ["A3048", "A2968", "A3047"]);
         assert_eq!(models("A3063"), ["A3064", "A3063"]);
+        assert_eq!(models("A3055"), ["A3056", "A3055"]);
+        assert_eq!(models("A3056"), models("A3055"));
+        assert_eq!(models("A3053"), ["A3053"]);
         assert_eq!(models("A9999"), ["A9999"]);
         assert_eq!(
             url("A3048"),
