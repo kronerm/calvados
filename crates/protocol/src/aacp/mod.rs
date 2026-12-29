@@ -12,6 +12,7 @@ pub mod device_status;
 pub mod ear_detection;
 pub mod eq_data;
 pub mod frame;
+pub mod heart_rate;
 pub mod proximity_keys;
 pub mod smart_routing;
 pub mod stem_press;
@@ -88,6 +89,8 @@ pub enum Packet {
     PrimaryBud(PrimaryBud),
     ProximityKeys(Vec<proximity_keys::ProximityKey>),
     RoutingResponse(RoutingResponse),
+    /// RTBuddy sensor data (opcode 0x17, class 0x100000).
+    Sensor(heart_rate::Sensor),
     StemPress(StemPress),
     /// The microphone uplink (opcode 0x58).
     Uplink(Uplink),
@@ -107,6 +110,9 @@ pub struct Opaque {
 /// bytes are in the `aacp_raw` trace).
 impl std::fmt::Debug for Opaque {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.opcode == heart_rate::OPCODE && self.payload.starts_with(&heart_rate::CLASS) {
+            return f.write_str("sensor");
+        }
         const SHOWN: usize = 16;
         let (shown, more) = (
             &self.payload[..self.payload.len().min(SHOWN)],
@@ -131,6 +137,14 @@ pub struct HexDump<'a>(pub &'a [u8]);
 
 impl std::fmt::Debug for HexDump<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // A datagram can bundle readings or a case ticket with other frames.
+        for frame in self.0.windows(10) {
+            match frame {
+                [4, 0, 4, 0, 0x17, 0, 0, 0, 16, 0] => return f.write_str("sensor data omitted"),
+                [4, 0, 4, 0, 0x4f, 0, _, _, 0, 0x1b] => return f.write_str("<UARP relay>"),
+                _ => {}
+            }
+        }
         self.0.iter().enumerate().try_for_each(|(i, b)| match i {
             0 => write!(f, "{b:02x}"),
             _ => write!(f, " {b:02x}"),
@@ -201,6 +215,9 @@ impl Packet {
                 map(smart_routing::parse_response, Self::RoutingResponse).parse(body)
             }
             stem_press::OPCODE => map(stem_press::parse, Self::StemPress).parse(body),
+            heart_rate::OPCODE if body.starts_with(&heart_rate::CLASS) => {
+                map(heart_rate::parse, Self::Sensor).parse(body)
+            }
             crash_log::OPCODE => map(crash_log::parse, Self::CrashLog).parse(body),
             crate::uarp::OPCODE => map(crate::uarp::parse_frame, Self::Uarp).parse(body),
             uplink::OPCODE => map(uplink::parse, Self::Uplink).parse(body),

@@ -8,6 +8,7 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use crate::MacAddress;
+use crate::aacp::heart_rate;
 use crate::aacp::{
     Activity, AudioSource, ControlCommand, ControlId, CrashLog, Cycle, DeviceRole, EarDetection,
     HandshakeStatus, KeyType, NoiseControlMode, Packet, Routing, RoutingResponse, Uplink,
@@ -201,6 +202,8 @@ pub enum Effect {
     Resume,
     /// The microphone's coded frames, in order ([`uplink::CONFIG`]).
     Mic(Vec<uplink::Unit>),
+    /// Only for the client that requested it.
+    HeartRate(heart_rate::Sample),
     /// Lower this host's media volume: the user started speaking with
     /// Conversation Awareness on, while we play.
     Duck,
@@ -310,6 +313,30 @@ enum Mic {
     Failed,
 }
 
+#[derive(Debug, Default)]
+enum HeartRate {
+    #[default]
+    Off,
+    Discovering,
+    Requested(Subscription),
+}
+
+#[derive(Debug)]
+struct Subscription {
+    service: u8,
+    stream: u32,
+    last: u32,
+    ack: SensorAck,
+}
+
+#[derive(Debug)]
+enum SensorAck {
+    Waiting,
+    EarlyReport(u32),
+    Retried,
+    Received,
+}
+
 /// What lives as long as one AACP session.
 #[derive(Debug)]
 struct Session {
@@ -324,9 +351,15 @@ struct Session {
     /// Our volume is lowered for Conversation Awareness.
     ducked: bool,
     mic: Mic,
+    sensor_seq: u8,
+    heart_rate: HeartRate,
 }
 
 impl Session {
+    fn sensor_request(&mut self, period: Option<u32>) -> Effect {
+        Effect::Send(heart_rate::request(&mut self.sensor_seq, period))
+    }
+
     fn new(pods: MacAddress, now: Instant) -> Self {
         Self {
             pods,
@@ -346,6 +379,8 @@ impl Session {
             crash_logs: CrashLogs::Quiet,
             ducked: false,
             mic: Mic::Stopped,
+            sensor_seq: 0,
+            heart_rate: HeartRate::Off,
         }
     }
 }
@@ -860,7 +895,11 @@ impl Engine {
                 // Both put in the case: let go, so playing here again comes
                 // out of this host's own speakers, as on iOS.
                 let put_away = match !was_in_case && self.state.in_case() {
-                    true => self.release(),
+                    true => self
+                        .stop_heart_rate()
+                        .into_iter()
+                        .chain(self.release())
+                        .collect(),
                     false => Vec::new(),
                 };
                 let worn = match !previous_ears.is_some_and(EarDetection::any_in_ear)
@@ -910,6 +949,7 @@ impl Engine {
             Packet::DeviceInformation(_) => self.identify(),
             Packet::ConversationAwareness(level) => self.conversation(level),
             Packet::CrashLog(log) => self.crash_log(log),
+            Packet::Sensor(sensor) => self.sensor(sensor),
             Packet::RoutingResponse(RoutingResponse {
                 kind: Routing::News(news),
                 from,
@@ -1032,16 +1072,133 @@ impl Engine {
         self.check_mic(now)
     }
 
-    /// The daemon is stopping: stop a running uplink, which the pods would
-    /// keep running for this host, the audio with it.
-    pub fn closing(&mut self) -> Vec<Effect> {
+    fn wearing(&self) -> bool {
+        let Some((left, right)) = self.state.ears() else {
+            return false;
+        };
+        let battery = &self.state.battery;
+        [(left, battery.left), (right, battery.right)]
+            .into_iter()
+            .any(|(ear, reading)| {
+                matches!(ear, crate::aacp::EarStatus::InEar)
+                    && reading.is_some_and(|r| {
+                        !matches!(r.status, Some(crate::aacp::ChargingStatus::Disconnected))
+                    })
+            })
+    }
+
+    /// Discover on demand, even on an already open link.
+    pub fn start_heart_rate(&mut self) -> Result<Effect, &'static str> {
+        let firmware = &self.state.firmware;
+        if !matches!(firmware.model.as_deref(), Some("A3063" | "A3064"))
+            || !firmware.version().is_some_and(|v| v.major == 9)
+        {
+            return Err("heart rate needs AirPods Pro 3 running firmware 9");
+        }
+        if !self.wearing() {
+            return Err("put at least one AirPod in your ear");
+        }
+        let session = self.session_mut().ok_or("the AirPods aren't connected")?;
+        if !matches!(session.heart_rate, HeartRate::Off) {
+            return Err("heart rate is already in use");
+        }
+        session.heart_rate = HeartRate::Discovering;
+        Ok(session.sensor_request(None))
+    }
+
+    pub fn monitoring_heart_rate(&self) -> bool {
+        self.session()
+            .is_some_and(|s| !matches!(s.heart_rate, HeartRate::Off))
+    }
+
+    pub fn stop_heart_rate(&mut self) -> Vec<Effect> {
         let Some(session) = self.session_mut() else {
             return Vec::new();
         };
-        match std::mem::take(&mut session.mic) {
-            Mic::Starting { .. } | Mic::Running { .. } => vec![Effect::Send(uplink::stop())],
-            Mic::Stopped | Mic::Failed => Vec::new(),
+        match std::mem::take(&mut session.heart_rate) {
+            HeartRate::Requested(_) => vec![session.sensor_request(Some(0))],
+            _ => Vec::new(),
         }
+    }
+
+    fn sensor(&mut self, sensor: heart_rate::Sensor) -> Vec<Effect> {
+        use heart_rate::{Event, Sensor};
+        let Sensor { seq, stream, event } = sensor;
+        let wearing = self.wearing();
+        let Some(session) = self.session_mut() else {
+            return Vec::new();
+        };
+        match (&mut session.heart_rate, event) {
+            (HeartRate::Discovering, Event::Descriptors(list)) => {
+                let mut ids = list.iter().filter_map(|&(id, valid)| valid.then_some(id));
+                let Some(service) = ids.next() else {
+                    return Vec::new();
+                };
+                if !wearing
+                    || ids.next().is_some()
+                    || list.contains(&(service, false))
+                    || !(1..128).contains(&service)
+                {
+                    return self.stop_heart_rate();
+                }
+                session.heart_rate = HeartRate::Requested(Subscription {
+                    service,
+                    stream,
+                    last: seq,
+                    ack: SensorAck::Waiting,
+                });
+                return vec![session.sensor_request(Some(1_000_000))];
+            }
+            (HeartRate::Requested(s), Event::Descriptors(list)) if s.stream == stream => {
+                if list.contains(&(s.service, false))
+                    || list.iter().any(|&(id, valid)| valid && id != s.service)
+                {
+                    return self.stop_heart_rate();
+                }
+            }
+            (HeartRate::Requested(s), Event::Ack(id))
+                if id == s.service && (stream == 0 || stream == s.stream) && seq > s.last =>
+            {
+                s.ack = SensorAck::Received;
+                s.last = seq;
+            }
+            (HeartRate::Requested(s), Event::Report(id, reading))
+                if id == s.service && stream == s.stream && seq > s.last =>
+            {
+                match s.ack {
+                    SensorAck::Received => {
+                        s.last = seq;
+                        if wearing && let Some(sample) = reading {
+                            return vec![Effect::HeartRate(sample)];
+                        }
+                    }
+                    // The reports can start without the reply. Ask once more.
+                    SensorAck::Waiting => s.ack = SensorAck::EarlyReport(seq),
+                    SensorAck::EarlyReport(first) if seq > first && wearing => {
+                        s.ack = SensorAck::Retried;
+                        return vec![session.sensor_request(Some(1_000_000))];
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        Vec::new()
+    }
+
+    /// Stop the streams the pods would otherwise keep running.
+    pub fn closing(&mut self) -> Vec<Effect> {
+        let mut effects = self.stop_heart_rate();
+        let Some(session) = self.session_mut() else {
+            return Vec::new();
+        };
+        if matches!(
+            std::mem::take(&mut session.mic),
+            Mic::Starting { .. } | Mic::Running { .. }
+        ) {
+            effects.push(Effect::Send(uplink::stop()));
+        }
+        effects
     }
 
     /// The pods run an uplink for us that we don't: left from a session
@@ -1812,18 +1969,23 @@ impl Engine {
         }
     }
 
-    /// A new primary bud: hold UARP; an update waits until it settles.
+    /// Hold UARP until the new primary settles. Its sensor IDs and sequence can change.
     fn primary_changes(&mut self, now: Instant) -> Vec<Effect> {
         if let Some(session) = self.session_mut() {
             session.uarp.hold = Some(now + UARP_SETTLE);
         }
-        self.with_updater(|updater| {
+        let mut effects = self.with_updater(|updater| {
             if !updater.is_up() {
                 return Vec::new();
             }
             tracing::info!("the primary bud changes: the update waits");
             updater.down(now)
-        })
+        });
+        if self.monitoring_heart_rate() {
+            effects.extend(self.stop_heart_rate());
+            effects.extend(self.start_heart_rate());
+        }
+        effects
     }
 
     /// A UARP message from the pods: the running version, a downstream
@@ -2307,6 +2469,165 @@ mod tests {
         e.handle(mic_frame(0), now());
         let fx = feed(&mut e, &set_ownership(false));
         assert!(fx.contains(&Effect::Send(uplink::stop())), "{fx:?}");
+    }
+
+    // Two services in one message. Only the second has the 9B47 heart
+    // rate layout. The report below is synthetic.
+    fn heart_rate_descriptors() -> Vec<u8> {
+        hex::decode(concat!(
+            "040004001700000010001301080110012a09081312056f746865722a8102081412fc01d3000000",
+            "040000011000000848656172745261746553657276696365090000094865617274526174650000",
+            "00100000085265706f727444657363726970746f727e00000a05200916a10185010a0e031427ff",
+            "ffff7f75209501b1020ab80426ff007508950181020615ff0a200195017508810226ff7f0615ff",
+            "0a210195017510810275089501150125021a04012a050181000600ff0923a1001500240615ff09",
+            "04950875088102060aff09129504750881028502060aff091396580275088102c0c000000d0000",
+            "084d61785265706f727453697a650000002000000459020000000000000800000856656e646f72",
+            "494420000004ac05000000000000",
+        ))
+        .unwrap()
+    }
+
+    fn pro3() -> Engine {
+        let mut e = engine();
+        e.state
+            .firmware
+            .reported(Some("A3064".into()), Some("91.3431046004000000.29".into()));
+        feed(
+            &mut e,
+            &hex::decode("040004000800010001010400040004000104015002010400040006000002").unwrap(),
+        );
+        e
+    }
+
+    #[test]
+    fn heart_rate_only_on_request_after_the_right_ack_and_while_worn() {
+        let mut e = pro3();
+        let descriptors = heart_rate_descriptors();
+        let ack = hex::decode("040004001700000010000800080210014a020814").unwrap();
+        let mut report = hex::decode(
+            "040004001700000010001c00080310013a1608141a12004980000000000000000000000000100000",
+        )
+        .unwrap();
+        let bundled = [&ack[..], &report].concat();
+        assert_eq!(
+            format!("{:?}", crate::aacp::HexDump(&bundled)),
+            "sensor data omitted"
+        );
+        assert!(!format!("{:?}", parse_datagram(&report)).contains("73"));
+        let send = |hex| Effect::Send(hex::decode(hex).unwrap());
+        assert!(feed(&mut e, &descriptors).is_empty());
+        assert_eq!(
+            e.start_heart_rate().unwrap(),
+            send("04000400170000001000040008012200")
+        );
+        assert!(e.start_heart_rate().is_err());
+        assert_eq!(
+            feed(&mut e, &descriptors),
+            [send(
+                "040004001700000010000f000802420b085410021a050140420f00"
+            )]
+        );
+        assert!(feed(&mut e, &report).is_empty());
+        feed(&mut e, &ack);
+        assert_eq!(
+            feed(&mut e, &report),
+            [Effect::HeartRate(heart_rate::Sample(73))]
+        );
+        assert!(feed(&mut e, &report).is_empty());
+        e.handle(ears(NotInEar, InCase), now());
+        report[13] += 1;
+        assert!(feed(&mut e, &report).is_empty());
+        e.handle(ears(InEar, InCase), now());
+        report[13] += 1;
+        assert_eq!(
+            feed(&mut e, &report),
+            [Effect::HeartRate(heart_rate::Sample(73))]
+        );
+        assert_eq!(
+            e.closing(),
+            [send(
+                "040004001700000010000f000803420b085410021a050100000000"
+            )]
+        );
+        report[13] += 1;
+        assert!(feed(&mut e, &ack).is_empty() && feed(&mut e, &report).is_empty());
+    }
+
+    #[test]
+    fn heart_rate_retries_once_if_reports_arrive_without_the_ack() {
+        let mut e = pro3();
+        e.start_heart_rate().unwrap();
+        feed(&mut e, &heart_rate_descriptors());
+        let report = |seq| {
+            Packet::Sensor(heart_rate::Sensor {
+                seq,
+                stream: 1,
+                event: heart_rate::Event::Report(20, Some(heart_rate::Sample(73))),
+            })
+        };
+        assert!(e.handle(report(2), now()).is_empty());
+        assert!(e.handle(report(2), now()).is_empty());
+        assert_eq!(sends(&e.handle(report(3), now())), 1);
+        assert!(e.handle(report(4), now()).is_empty());
+        feed(
+            &mut e,
+            &hex::decode("040004001700000010000800080510014a020814").unwrap(),
+        );
+        assert_eq!(
+            e.handle(report(6), now()),
+            [Effect::HeartRate(heart_rate::Sample(73))]
+        );
+    }
+
+    #[test]
+    fn heart_rate_cancels_during_startup_and_does_not_follow_a_reconnect() {
+        let mut e = pro3();
+        let mut descriptors = heart_rate_descriptors();
+        e.start_heart_rate().unwrap();
+        descriptors[100] ^= 1;
+        assert!(feed(&mut e, &descriptors).is_empty());
+        assert!(e.stop_heart_rate().is_empty());
+        descriptors[100] ^= 1;
+        assert!(feed(&mut e, &descriptors).is_empty());
+        e.start_heart_rate().unwrap();
+        assert_eq!(sends(&feed(&mut e, &descriptors)), 1);
+        assert_eq!(sends(&e.stop_heart_rate()), 1);
+        assert!(e.stop_heart_rate().is_empty());
+        e.start_heart_rate().unwrap();
+        reconnect(&mut e, Duration::from_secs(1));
+        assert!(!e.monitoring_heart_rate());
+        assert!(feed(&mut e, &descriptors).is_empty());
+        assert!(e.start_heart_rate().is_err());
+    }
+
+    #[test]
+    fn a_new_primary_needs_its_own_heart_rate_service_and_ack() {
+        let mut e = pro3();
+        let mut descriptors = heart_rate_descriptors();
+        e.start_heart_rate().unwrap();
+        feed(&mut e, &descriptors);
+        feed(
+            &mut e,
+            &hex::decode("040004001700000010000800080210014a020814").unwrap(),
+        );
+        // Both in, then the right bud takes over.
+        feed(
+            &mut e,
+            &hex::decode("04000400040002040150020102015002010400040006000000").unwrap(),
+        );
+        assert_eq!(
+            sends(&feed(&mut e, &hex::decode("04000400080002000101").unwrap())),
+            2
+        );
+        let late = heart_rate::Sensor {
+            seq: 3,
+            stream: 1,
+            event: heart_rate::Event::Report(20, Some(heart_rate::Sample(73))),
+        };
+        assert!(e.handle(Packet::Sensor(late), now()).is_empty());
+        descriptors[15] = 3;
+        assert_eq!(sends(&feed(&mut e, &descriptors)), 1);
+        assert!(feed(&mut e, &descriptors).is_empty());
     }
 
     fn mic_frame(stamp: u32) -> Packet {

@@ -29,6 +29,7 @@ use protocol::protocol::parse_datagram;
 use protocol::settings::{Setting, Settings};
 use protocol::superbinary::Package;
 use protocol::update::Goal;
+use tokio::net::UnixStream;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, oneshot, watch};
 use tracing_subscriber::{EnvFilter, layer::SubscriberExt as _, util::SubscriberInitExt as _};
@@ -70,6 +71,7 @@ enum Input {
     Noise(NoiseControlMode),
     /// Take the audio here, asked for.
     Take,
+    HeartRate(UnixStream, oneshot::Sender<Result<(), &'static str>>),
     /// The press-and-hold cycle.
     Cycle(Cycle),
     /// An Apple device advertising nearby, with its manufacturer data (from
@@ -243,18 +245,40 @@ impl<'a> Aacp<'a> {
     }
 }
 
+/// The first good reading took up to six seconds. Don't leave the sensor
+/// running on an unrecognised layout or after losing contact.
+const HEART_RATE_TIMEOUT: Duration = Duration::from_secs(15);
+
+struct Reader {
+    socket: UnixStream,
+    until: tokio::time::Instant,
+}
+
+async fn reader_gone(reader: &mut Option<Reader>) {
+    use tokio::io::AsyncReadExt as _;
+    let Some(reader) = reader else {
+        return std::future::pending().await;
+    };
+    // The client only reads, so EOF alone normally wakes us.
+    let _ = tokio::time::timeout_at(reader.until, reader.socket.read(&mut [0])).await;
+}
+
 /// The daemon: attach whenever BlueZ reports the pods connected (never
 /// paging them), and drive the engine with everything that happens.
 async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedReceiver<Input>) {
     let mut aacp = Aacp::attach(daemon, Duration::ZERO);
     let mut playback = daemon.media.as_ref().map(mpris::Media::playback);
     let mut recording = daemon.mic.recording();
+    let mut reader = None;
     let mut shutdown = std::pin::pin!(shutdown_signal());
     // The source is offered while the audio is here: the pods give the
     // audio to the host that starts the uplink.
     let mut offered = false;
     let mut catalog = firmware::Catalog::new();
     loop {
+        if !engine.monitoring_heart_rate() {
+            reader = None;
+        }
         let model = engine.state().firmware.model.as_deref();
         if let Some(model) = model {
             catalog.check(model, &daemon.inputs, Instant::now());
@@ -275,7 +299,7 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
             () = &mut shutdown => {
                 tracing::info!("shutdown signal received, exiting");
                 for effect in engine.closing() {
-                    let _ = perform(daemon, aacp.session(), effect).await;
+                    let _ = perform(daemon, aacp.session(), effect, &mut reader).await;
                 }
                 return;
             }
@@ -299,6 +323,7 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                 }
             },
             () = sleep_until(wake) => engine.tick(Instant::now()),
+            () = reader_gone(&mut reader) => engine.stop_heart_rate(),
             Some(input) = inputs.recv() => match input {
                 Input::Set(setting, enabled) => {
                     engine.set(setting, enabled);
@@ -307,6 +332,21 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                 }
                 Input::Noise(mode) => engine.set_noise_mode(mode),
                 Input::Take => engine.take_audio(Instant::now()),
+                Input::HeartRate(socket, reply) => match engine.start_heart_rate() {
+                    Ok(effect) => {
+                        if reply.send(Ok(())).is_err() {
+                            engine.stop_heart_rate();
+                            continue;
+                        }
+                        let until = tokio::time::Instant::now() + HEART_RATE_TIMEOUT;
+                        reader = Some(Reader { socket, until });
+                        vec![effect]
+                    }
+                    Err(reason) => {
+                        let _ = reply.send(Err(reason));
+                        Vec::new()
+                    }
+                },
                 Input::Cycle(cycle) => engine.set_cycle(cycle),
                 Input::Nearby(address, advertisement) => engine.nearby(
                     address.0,
@@ -362,7 +402,7 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
             }
         };
         for effect in effects {
-            if let Err(e) = perform(daemon, aacp.session(), effect).await {
+            if let Err(e) = perform(daemon, aacp.session(), effect, &mut reader).await {
                 aacp.down(daemon, &mut engine, &e);
                 break;
             }
@@ -396,7 +436,12 @@ async fn receive(session: &mut Session) -> anyhow::Result<Vec<Packet>> {
 }
 
 /// Perform one engine [`Effect`]; an error ends the session.
-async fn perform(daemon: &Daemon, session: Option<&Session>, effect: Effect) -> anyhow::Result<()> {
+async fn perform(
+    daemon: &Daemon,
+    session: Option<&Session>,
+    effect: Effect,
+    reader: &mut Option<Reader>,
+) -> anyhow::Result<()> {
     let pods = session.map(|session| session.device.address());
     match effect {
         Effect::Send(bytes) => {
@@ -432,6 +477,13 @@ async fn perform(daemon: &Daemon, session: Option<&Session>, effect: Effect) -> 
         Effect::Pause => daemon.media.iter().for_each(mpris::Media::pause),
         Effect::Resume => daemon.media.iter().for_each(mpris::Media::resume),
         Effect::Mic(units) => daemon.mic.audio(units),
+        Effect::HeartRate(sample) => {
+            if let Some(reader) = reader
+                && reader.socket.try_write(&[sample.0]).is_ok()
+            {
+                reader.until = tokio::time::Instant::now() + HEART_RATE_TIMEOUT;
+            }
+        }
         Effect::CrashLog { pods, bud, data } => state::save_crash_log(pods, bud, &data),
         Effect::Duck | Effect::Unduck => pods
             .into_iter()

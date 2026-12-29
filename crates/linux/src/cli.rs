@@ -8,6 +8,7 @@ use futures_util::{Stream, StreamExt as _, stream};
 use protocol::aacp::NoiseControlMode;
 use protocol::display;
 use serde_json::{Value, json};
+use tokio::io::AsyncReadExt as _;
 use zbus::fdo::DBusProxy;
 use zbus::proxy::CacheProperties;
 
@@ -16,6 +17,7 @@ use crate::dbus::{self, WireComponent, WirePeerUpdate, WireUpdate};
 const USAGE: &str = "\
 usage: calvados                      run the daemon
        calvados watch                print the state as JSON, one line per change
+       calvados heart-rate           print beats per minute until interrupted (Pro 3)
        calvados take                 take the AirPods' audio to this computer
        calvados set auto-switch|auto-connect on|off|toggle
        calvados set noise anc|transparency|adaptive|next
@@ -77,6 +79,7 @@ trait Calvados {
     fn set_pod(&self, name: &str, value: &str) -> zbus::Result<()>;
     fn rename(&self, name: &str) -> zbus::Result<()>;
     fn take_audio(&self) -> zbus::Result<()>;
+    fn heart_rate(&self) -> zbus::Result<zbus::zvariant::OwnedFd>;
     #[zbus(property)]
     fn auto_switch(&self) -> zbus::Result<bool>;
     #[zbus(property)]
@@ -97,6 +100,18 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
         .await?;
     match args[..] {
         ["watch"] => watch(&bus, &proxy).await,
+        ["heart-rate"] => {
+            let fd = std::os::fd::OwnedFd::from(proxy.heart_rate().await.map_err(failure)?);
+            let mut reader = tokio::net::UnixStream::from_std(fd.into())?;
+            let mut bpm = [0];
+            while reader.read(&mut bpm).await? != 0 {
+                if writeln!(std::io::stdout(), "{}", bpm[0]).is_err() {
+                    break;
+                }
+            }
+            anyhow::ensure!(bpm[0] != 0, "no heart rate reading from the AirPods");
+            Ok(())
+        }
         ["set", "auto-switch", value] => {
             let enabled = flag(value, proxy.auto_switch()).await?;
             Ok(proxy.set_auto_switch(enabled).await?)

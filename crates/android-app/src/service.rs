@@ -461,7 +461,7 @@ fn execute_effect(conn: &Conn, effect: Effect, playing: &Playing) -> bool {
         // The output is restarted on every RouteAudio instead: after another
         // host had the audio, every take stalls, and waiting first costs ~1 s.
         // Linux only: Android has no way for an app to offer a microphone.
-        Effect::RestartStream | Effect::Mic(_) => {}
+        Effect::RestartStream | Effect::Mic(_) | Effect::HeartRate(_) => {}
         // Like an iPhone: pause. Playing on would leave the pods' remote
         // suspend in place, and the stream would only restart once Android
         // gives up on the stalled output (~10 s).

@@ -75,6 +75,28 @@ and resumes the sink after a stop) and that a start can go unanswered
 (up to 0.6 s to answer; three tries). Its second path, Opus dictation
 over ATT on PSM 0x1F ("DoAP"), isn't built here.
 
+## Heart rate over AACP (Pro 3, 9B47)
+
+From LibrePods and [measurements on Linux](https://github.com/kronerm/calvados/pull/2#issuecomment-8128859850).
+Opcode 0x17 carries class `00 00 10 00`, a 16-bit little-endian length and
+a protobuf message (`SensorDataWX`). The command and report services differ.
+
+- Ask for all descriptors (empty field 4) even on an existing Bluetooth
+  link. Two descriptors came in one message (repeated field 5). Service
+  19 advertised HostLibHID, 20 HeartRate. Match the dictionary and the
+  126-byte HID layout before using that number. A new primary can start
+  its own sequence and send a different map.
+- Set service 84, setting 2 (field 8) to `01 40 42 0f 00` for one second
+  or `01 00 00 00 00` to stop. The last four bytes are microseconds,
+  little endian. Both the reply (field 9) and the reports (field 7)
+  came from the service in the descriptor. On one fresh connection the
+  reports started without a visible reply. After two distinct reports
+  without it, request the interval once more. Still wait for the reply.
+- An 18-byte report alone doesn't mean contact. The first four failed
+  the checks in `aacp/heart_rate.rs`. One passed 73 ms after the last bud
+  came out, so check the ears too. A longer message sometimes followed
+  the stop reply. Ignore reports once the reader is gone.
+
 ## Not built (yet)
 
 - Raw ATT on PSM 0x1F (R; Linux maybe through BlueZ's GATT, untried). The
