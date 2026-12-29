@@ -224,8 +224,9 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   [len 4]`, four u32). In (`Received`): 0x04 as `RunningVersion`, 0x06,
   0x09 with `Processing` flags (low byte 1 staged, 2 denied, 3 abandoned, 4
   corrupt; the reason above), 0x0D, 0x17; the rest only logged. Data
-  responses carry at most `MAX_DATA`. **No apply (0x0A) message exists;
-  keep it that way.** The Python tools use the GATT characteristic
+  responses carry at most `MAX_DATA`. **Never send Apply (0x0A) to a
+  bud.** Only `update/case.rs` can send it inside the relay to an A3122
+  (below). The Python tools use the GATT characteristic
   (`94110001-…`, one-byte fragment header); calvados doesn't.
 - `superbinary.rs` — `Package`: a `firmware.uarp` checked as the pods
   check it (format ≤ 4, header length 0x2c, binary length within the
@@ -255,12 +256,12 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   (~30 min). `check`: both buds in the case and the release newer than the
   running firmware, exactly when known, else by major.minor (equal is not
   newer; the pods refuse equal and older anyway).
-  `Goal`: `Install`, or `ProbeCase` (`calvados firmware try-probe-case`,
+  `Goal`: `Install`, `InstallCase` (below) or `ProbeCase` (`calvados firmware try-probe-case`,
   D-Bus `TryProbeCase`, Linux only): an offer that only holds the pods
   across a lid close, so the case tunnels through the primary as downstream
   1 and is asked its version; at most 10 % of `FTAB` served, never staged,
   withdrawn once the case answers or after 3 minutes (`Failure::NoCase`).
-  It can only work with a case on 9A348 or later: older cases never
+  On Pro 2 this needs a case on 9A348 or later. Older Pro 2 cases never
   tunnel (switched off in their flash; docs/case.md), and only their Find
   My owner's Apple device can update them. When nothing newer than the
   running firmware exists, the probe offers the latest as the next release
@@ -303,7 +304,7 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   host joining second often gets no 0x1D.
 - The pods announce the other bud as downstream (0x17, acked with 0x18),
   and the case as downstream 1 while it tunnels through the primary (only
-  across a lid close with an offer held, and only from a case on 90.x;
+  across a lid close with an offer held, from 90.x on Pro 2;
   docs/case.md). The case is then asked its version through the relay;
   answers are logged (`UARP: the case's firmware`, `UARP: from
   downstream`). The pods' own offers (a dynamic `MTIC` asset, usage
@@ -321,9 +322,10 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   release's version, the preconditions), then offered once settled. A done
   or failed update is dropped at the next session, so the firmware line
   shows again.
-- The update survives a session drop with the same pods (`disconnected`
+- A bud update survives a session drop with the same pods (`disconnected`
   takes it down, the next settled session offers it again) and waits out a
-  primary change the same way. `cancel_update` rescinds.
+  primary change the same way. A case update ends on either change.
+  `cancel_update` rescinds.
 - Peers: every status change goes to the other hosts (`DeviceState::hosts`)
   as `News::Update`, progress in 1 % steps; the exact firmware from our own
   query as `News::Firmware`, also to hosts that join (a `ConnectedDevices`
@@ -527,12 +529,13 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   `7.1 (6663)` without UARP), `LatestFirmware` (`9.0.348 (9A348)`, empty
   until checked), `FirmwareUpdate`, `StartUpdate` (fails with the
   refusal's text; the package is fetched after it returns), `CancelUpdate`,
-  `TryProbeCase`, `Update` (`(state, percent, detail)`) and `PeerUpdate`
+  `TryProbeCase`, `UpdateCase` (confirmed model, consent to send the
+  identifier), `Update` (`(state, percent, detail)`) and `PeerUpdate`
   (the host first).
 - `cli.rs` — `calvados set pod <setting> <value>|toggle` and `rename
   <name>` (D-Bus `Pods` a{ss}, `SetPod`, `Rename`; `watch` carries `pods`),
   `calvados watch` / `set …` / `firmware
-  status|update|cancel|try-probe-case`: a zbus proxy client of the daemon's
+  status|update|cancel|try-probe-case|update-case`: a zbus proxy client of the daemon's
   own D-Bus object (no daemon logic), for shells without D-Bus. `firmware
   update` follows `Update` until staged, then says to close the lid
   (Ctrl-C leaves the update running). `watch` prints JSON lines on
@@ -887,9 +890,9 @@ next session's version query shows it (`Done`). Done over AACP on Nov 14
 lid closed the primary let the link go 30 s in (probes held a first close 77 s and 2m20s; why it varies is open). Before that only over GATT with
 a Python tool, since removed (Oct 27, ~8 minutes; docs/uarp.md).
 
-Rules:
-- never an apply (no 0x0A message exists), never a solicitation; only
-  the offer, data responses, rescinds and acks;
+Rules for the buds:
+- never an apply or a solicitation. Only the offer, data responses,
+  rescinds and acks;
 - preconditions (`update::check`): a model the update has been done on
   (`update::supported`: Pro 2 USB-C or Pro 3 A3063/A3064 with a measured
   A3064 package, else `Refusal::Unsupported` and neither UI offers it),
@@ -901,12 +904,19 @@ Rules:
   stays (nothing rescinds it);
 - other calvados hosts learn the progress through `News`, and an update
   isn't started while one of them reports one running;
-- only the buds: the case's payload is never offered. A case on 7B21 is
+- never offer the buds' case payload. A Pro 2 case on 7B21 is
   updated only by its Find My owner's Apple device (docs/case.md).
 
 `ProbeCase` reached a 9B47 case (Nov 14: downstream 1 ~2 s after the
-close, its version 9.1.47 through the relay; docs/case.md). Untested: a
-case update itself (offering the case its package as downstream 1).
+close, its version 9.1.47 through the relay; docs/case.md).
+
+Only `Goal::InstallCase` (Linux, `calvados firmware update-case`) may
+offer a separate A3122 package to downstream 1. Require confirmation of
+the model and consent to send the identifier to Apple before starting.
+Keep relay bytes, requests and tickets out of logs. Require a current
+A3063/A3064 primary, both buds stowed, external power and the same link.
+Only after the case stages the image with its ticket, send Apply once
+inside the relay. Verify the running version on a new connection.
 
 ## Debugging a reboot
 

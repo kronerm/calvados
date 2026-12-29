@@ -14,6 +14,8 @@ use protocol::superbinary::Package;
 use sha2::{Digest as _, Sha256};
 
 mod catalog;
+mod rap;
+pub use rap::ticket;
 
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 60 * 60);
 const TIMEOUT: Duration = Duration::from_secs(30);
@@ -154,6 +156,22 @@ impl Client {
             .inspect(|package| tracing::info!(?package, "firmware package ready"))
             .inspect_err(|e| tracing::warn!(%release, "firmware package: {e:#}"))
             .ok()
+    }
+
+    /// Only for an explicit case update. The case and buds use the same
+    /// build name but different archives.
+    pub fn fetch_case(&self, buds: &Release, cache: Option<&Path>) -> Option<Package> {
+        let case = self.release(&["A3122".into()])?;
+        let asset = case.package.as_ref()?;
+        if asset.model != "A3122"
+            || asset.sha256.is_none()
+            || case.build != buds.build
+            || case.version != buds.version
+        {
+            tracing::warn!("no matching A3122 package");
+            return None;
+        }
+        self.fetch(&case, cache)
     }
 
     /// Cache the whole zip by its catalog digest. Both generations of buds
@@ -330,7 +348,7 @@ fn checked(zip: &[u8], asset: &Asset, release: &Release) -> anyhow::Result<Packa
     );
     let image = name(&inner, "FirmwareImageFile")?;
     let bytes = member(&mut archive, &format!("{bundle}/{image}"), DOWNLOAD_LIMIT)?;
-    let package = Package::parse(bytes)?;
+    let package = Package::from_asset(bytes, asset)?;
     anyhow::ensure!(
         package.version() == release.version,
         "the package is {}, not {}",

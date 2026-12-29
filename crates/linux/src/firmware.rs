@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use firmware_fetch::Client;
 use protocol::firmware::Release;
+use protocol::update::Goal;
 use tokio::sync::mpsc;
 
 use crate::Input;
@@ -51,11 +52,23 @@ impl Catalog {
 
     /// `release`'s package, from the cache or downloaded, checked; reported
     /// as [`Input::Package`] (`None` when it couldn't be had).
-    pub fn fetch_package(&self, release: Arc<Release>, inputs: &mpsc::UnboundedSender<Input>) {
+    pub fn fetch_package(
+        &self,
+        release: Arc<Release>,
+        goal: Goal,
+        inputs: &mpsc::UnboundedSender<Input>,
+    ) {
         let (client, inputs) = (self.client.clone(), inputs.clone());
         tokio::task::spawn_blocking(move || {
-            let package = client.fetch(&release, cache_dir().as_deref());
-            let _ = inputs.send(Input::Package(release, package));
+            let cache = cache_dir();
+            let package = client.fetch(&release, cache.as_deref());
+            let case = match goal {
+                Goal::InstallCase if package.is_some() => {
+                    client.fetch_case(&release, cache.as_deref())
+                }
+                _ => None,
+            };
+            let _ = inputs.send(Input::Package(release, package, case));
         });
     }
 }

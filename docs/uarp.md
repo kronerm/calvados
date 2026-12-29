@@ -88,7 +88,7 @@ details). Only over AACP 0x4F, and only once the session has settled and
   payload count from the SuperBinary header), data responses (exactly what
   is asked, cut to 989 bytes; unknown asset or offset past the end: status
   0x11), rescind (asset 1), acks 0x0F and 0x18, and the relay 0x1B to the
-  case (downstream 1). **Never 0x0A (apply), never a solicitation.**
+  case (downstream 1). **Never 0x0A (apply) to a bud, never a solicitation.**
 - The package is checked first as the pods check it (header, ranges,
   `FTAB`'s SHA-256; §4).
 - Offer unanswered for 10 s: `NoAnswer` (another host holds the
@@ -100,6 +100,12 @@ details). Only over AACP 0x4F, and only once the session has settled and
   the case tunnels through as downstream 1 and is asked its version; at
   most 10 % of `FTAB` served, never staged, withdrawn once the case answers
   or after 3 min ([case.md](case.md)).
+- `Goal::InstallCase` (A3122 only) holds the primary the same way. On
+  downstream 1, check the protocol version, model and running version,
+  then offer the case's own package. Answer its `IM4M` request with a
+  ticket from Apple. Only once the case has staged it, send 0x0A inside
+  the relay. A successful 0x0B acknowledges Apply. Read tag 5 on the
+  next connection to verify installation.
 
 ## 0. Framing and plumbing (Known)
 
@@ -247,7 +253,7 @@ Tags 1–4 and 9 fall back to "UNKNOWN" (0x1e8370) without a callback
    The buds take only `FTAB` (update.md §3). Max per request = ep[1].
 3. Pause/resume **0x08**; rescind **0x0c**.
 4. Fully staged → **0x09** flags 1 [rkof 0x106b50], "Asset <%u> fully staged".
-5. **0x0a** apply (calvados never sends it): `FUN_000756d4` → `FUN_000bc390`
+5. **0x0a** apply (calvados never sends it to a bud): `FUN_000756d4` → `FUN_000bc390`
    [rkof 0xbc390]: only from transport 0x10/0x11 (`bic #1; cmp #0x10`
    [rkof 0xbc3a0]); if staged is newer than running (`FUN_000bfd5c`,
    `FUN_001082e4`) `FUN_00086b1c` (NVRAM state save, Inferred pre-reset)
