@@ -1142,6 +1142,10 @@ impl Engine {
             return Vec::new();
         }
         tracing::info!("take: asked for");
+        // After a reconnect we can own the audio with A2DP still off.
+        if matches!(self.ownership(), Ownership::Owning(_)) {
+            return vec![Effect::RouteAudio];
+        }
         self.take(now)
     }
 
@@ -2253,7 +2257,9 @@ mod tests {
         assert_eq!(sends(&e.take_audio(now())), 4);
         assert_eq!(feed(&mut e, &set_ownership(true)), [Effect::RouteAudio]);
         assert!(matches!(e.ownership(), Ownership::Owning(_)));
-        assert!(e.take_audio(now()).is_empty(), "held already");
+        let held = e.ownership();
+        assert_eq!(e.take_audio(now()), [Effect::RouteAudio]);
+        assert_eq!(e.ownership(), held);
         let restarted = std::iter::from_fn(|| {
             let at = e.next_wake()?;
             Some(e.tick(at))
