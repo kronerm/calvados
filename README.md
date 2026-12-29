@@ -171,14 +171,15 @@ calvados firmware status|update|cancel
 
 ## Updating the AirPods' firmware
 
-When Apple has newer firmware, the panel and the notification say so and
-offer **Update**.
+On AirPods Pro 2 (USB-C) and Pro 3 (A3063 or A3064), the panel and the
+notification offer **Update** when Apple has newer firmware. On a Pro 3
+reporting A3065, only the catalog check is enabled.
 
-1. Put both buds in the case, plug it in, keep the lid open. Your other
-   calvados devices can stay connected; turn off Bluetooth on any iPhone
-   or Mac nearby.
+1. Charge both buds and the case. Put the buds in the case, plug it in
+   and keep the lid open. Your other calvados devices can stay connected.
+   Turn off Bluetooth on any iPhone or Mac nearby.
 2. Tap **Update** (or `calvados firmware update`). It downloads the
-   firmware from Apple and sends it: about 5 minutes, until it says
+   firmware from Apple and sends it in about 5–8 minutes, until it says
    "Staged: close the lid".
 3. Close the lid and leave the case plugged in for about 30 minutes: the
    case installs it on both buds.
@@ -192,11 +193,13 @@ shows the progress meanwhile.
 
 **How safe is it?** The AirPods only accept Apple-signed firmware newer
 than what they run, and install it themselves, as they do from an iPhone.
-It was done from Linux (9.0.348 to 9.1.47); the phone runs the same code.
+It was done from Linux on Pro 2 (9.0.348 to 9.1.47) and Pro 3 (8.1.34
+to 9.1.47). The phone runs the same code.
 Still, if an update goes wrong, only Apple can fix it.
 
-**The case isn't updated.** Its firmware is in the same package but is
-never offered. A case on firmware before 9.0 can be updated only by an
+**The case isn't updated.** The Pro 3 case has a separate package.
+On Pro 2, the case firmware is in the buds' package. A Pro 2 case on
+firmware before 9.0 can be updated only by an
 iPhone or Mac that has the AirPods in Find My; from 9.0 on it can be
 reached through the buds, which calvados doesn't do yet. To see the
 case's version, plug it into a computer: `lsusb -v -d 05ac:139e | grep

@@ -212,7 +212,7 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   of `Assets`: `FirmwareVersionMajor`/`Minor`/`Release`, `Build`; the Pro
   3's entry has the pods' own form there, major 91 and a source version as
   the minor, so its version is the build's name, `ExactVersion::of_build`:
-  9B47 is 9.1.47).
+  9B47 is 9.1.47). A3065 uses the Pro 3 list for checks only.
 - `uarp.rs` — UARP as a controller (docs/uarp.md), carried in AACP as
   opcode 0x4F (`[len 2 LE]` + one whole message, ≤ 1007 bytes, no fragment
   header; `Packet::Uarp`; Apple hosts' route, the pods' transport 0xd).
@@ -315,7 +315,9 @@ Cargo's downloads, `target` and cargo-apk2 are cached per job, keyed on
   `update::check`'s). An actionable refusal (not connected, not in the
   case, version unknown) becomes the status, `Failed(Refused)`, unless an
   update runs, and isn't told to peers. Otherwise → `Downloading`; the
-  platform fetches and hands `package(Option<Package>)`, checked again (the
+  platform fetches and hands `package(&request, Option<Package>, now)`.
+  The same `Arc<Release>` must come back, so a cancelled download can't
+  finish a later one. The engine checks again (the
   release's version, the preconditions), then offered once settled. A done
   or failed update is dropped at the next session, so the firmware line
   shows again.
@@ -389,7 +391,7 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   `firmware-fetch`, as on Linux: the catalog checked once a day per product
   (`Catalog::due`), the package fetched on `UPDATE_FIRMWARE`, each on a
   thread posting `Event::Catalog` / `Event::Package`; the package cached as
-  `<build>.uarp` in `getCacheDir`. Hence `INTERNET`, the app's only network
+  `<sha256>.zip` in `getCacheDir`. Hence `INTERNET`, the app's only network
   use.
 - `link.rs` — the AACP L2CAP socket (connect / send / read thread),
   through a hidden `BluetoothSocket` constructor by reflection, trying each
@@ -516,10 +518,12 @@ power-on (`LinkChange`). Its length caps at 255, i.e. 15 events.
   day per product, in memory (ureq: rustls, ring, bundled roots); the
   result returns as `Input::Catalog` (a failed check keeps the last
   answer). The package: the release's zip (`__BaseURL` + `__RelativePath`),
-  `AssetData/Firmware.acsw/firmware.uarp` read with `zip` (pure Rust
-  inflate), checked (`Package::parse`, the release's version) and cached as
-  `$XDG_CACHE_HOME/calvados/<build>.uarp` (written aside, renamed), reused
-  while it checks out; `Input::Package`. D-Bus: `Firmware` (`7.1.21`, or
+  read with `zip` following `FirmwareBundle` and `FirmwareImageFile` in
+  the two plists. Check the catalog SHA-256, model, build, and the parsed
+  image's version, including on reuse from
+  `$XDG_CACHE_HOME/calvados/<sha256>.zip` (written aside, renamed). Older
+  catalogs without a SHA-256 get no cache. `Input::Package`. D-Bus:
+  `Firmware` (`7.1.21`, or
   `7.1 (6663)` without UARP), `LatestFirmware` (`9.0.348 (9A348)`, empty
   until checked), `FirmwareUpdate`, `StartUpdate` (fails with the
   refusal's text; the package is fetched after it returns), `CancelUpdate`,
@@ -887,10 +891,9 @@ Rules:
 - never an apply (no 0x0A message exists), never a solicitation; only
   the offer, data responses, rescinds and acks;
 - preconditions (`update::check`): a model the update has been done on
-  (`update::supported`: the Pro 2 USB-C's buds; else
-  `Refusal::Unsupported`, and neither UI offers the release, since
-  another model's catalog entry would offer it untried; the Pro 3's is
-  PR #2), both buds in the case, the release newer than what runs; power
+  (`update::supported`: Pro 2 USB-C or Pro 3 A3063/A3064 with a measured
+  A3064 package, else `Refusal::Unsupported` and neither UI offers it),
+  both buds in the case, the release newer than what runs; power
   is the pods' call (they defer until the case charges);
 - no UARP unless settled and the primary isn't changing (see the engine);
 - the watchdog rescinds after 60 s without a request;

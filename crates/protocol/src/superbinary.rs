@@ -58,6 +58,7 @@ pub enum PackageError {
     Length(u32),
     /// A range past the binary length.
     Range(&'static str),
+    PayloadHeaders,
     MetadataTlv,
     NoFtab,
     NoDigest,
@@ -72,6 +73,7 @@ impl fmt::Display for PackageError {
             Self::HeaderLength(len) => write!(f, "header length {len:#x}, not 0x2c"),
             Self::Length(len) => write!(f, "binary length {len} past the file's end"),
             Self::Range(what) => write!(f, "{what} past the binary's end"),
+            Self::PayloadHeaders => f.write_str("invalid payload header table"),
             Self::MetadataTlv => f.write_str("a metadata entry past its range"),
             Self::NoFtab => f.write_str("no FTAB payload"),
             Self::NoDigest => f.write_str("FTAB has no SHA-256"),
@@ -159,10 +161,18 @@ impl Package {
             ExactVersion::from_be_bytes(bytes[12..].first_chunk().ok_or(PackageError::TooShort)?);
         range(&bytes, 28, length, "metadata")?;
         let headers = range(&bytes, 36, length, "payload headers")?;
+        let size = headers.end - headers.start;
+        if !size.is_multiple_of(PAYLOAD_HEADER_LEN) {
+            return Err(PackageError::PayloadHeaders);
+        }
+        let count =
+            u16::try_from(size / PAYLOAD_HEADER_LEN).map_err(|_| PackageError::PayloadHeaders)?;
         let payloads = (headers.start..headers.end)
             .step_by(PAYLOAD_HEADER_LEN as usize)
-            .take_while(|at| at + PAYLOAD_HEADER_LEN <= headers.end)
             .map(|at| {
+                if word(at)? != PAYLOAD_HEADER_LEN {
+                    return Err(PackageError::PayloadHeaders);
+                }
                 Ok(Payload {
                     at,
                     tag: bytes[at as usize + 4..at as usize + 8]
@@ -187,8 +197,7 @@ impl Package {
         Ok(Self {
             version,
             length,
-            payloads: u16::try_from(payloads.len())
-                .map_err(|_| PackageError::Range("payload count"))?,
+            payloads: count,
             ftab: ftab.data.clone(),
             ftab_header: ftab.at,
             bytes,
@@ -413,6 +422,8 @@ pub(crate) mod tests {
             parse(&set(0x2c + 0x28 + 4, u32::from_be_bytes(*b"STFC"))),
             Some(PackageError::NoFtab)
         );
+        assert!(parse(&set(40, 2 * PAYLOAD_HEADER_LEN + 1)).is_some());
+        assert!(parse(&set(HEADER_LEN as usize, PAYLOAD_HEADER_LEN - 4)).is_some());
         // FTAB's data one byte longer than the binary.
         let ftab_len_at = 0x2c + 0x28 + 36;
         let len = u32::try_from(FTAB_DATA.len()).unwrap();

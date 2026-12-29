@@ -222,11 +222,16 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
-/// Whether the update has been done on this model from calvados: the buds
-/// of AirPods Pro 2 (USB-C). Another model's catalog entry would offer it
-/// untried (AirPods Pro 3's is PR #2).
-pub fn supported(firmware: &Firmware) -> bool {
-    matches!(firmware.model.as_deref(), Some("A3047" | "A3048"))
+/// Only pairs updated from calvados. Both Pro 3 primaries took A3064's zip.
+pub fn supported(firmware: &Firmware, release: &Release) -> bool {
+    let asset = release.package.as_ref();
+    match firmware.model.as_deref() {
+        Some("A3047" | "A3048") => {
+            asset.is_none_or(|a| matches!(a.model.as_str(), "A3047" | "A3048" | "A2968"))
+        }
+        Some("A3063" | "A3064") => asset.is_some_and(|a| a.model == "A3064" && a.sha256.is_some()),
+        _ => false,
+    }
 }
 
 /// Whether pods in `state` take `release`: both buds in the open case (an
@@ -236,7 +241,7 @@ pub fn supported(firmware: &Firmware) -> bool {
 ///
 /// [`Firmware::older_than`]: crate::firmware::Firmware::older_than
 pub fn check(state: &DeviceState, release: &Release) -> Result<(), Refusal> {
-    if !supported(&state.firmware) {
+    if !supported(&state.firmware, release) {
         return Err(Refusal::Unsupported);
     }
     let newer = state
@@ -988,9 +993,6 @@ mod tests {
         assert_eq!(check(&worn, release), Err(Refusal::NotInCase));
         let unplugged = state(EarStatus::InCase, ChargingStatus::Discharging, OLD);
         assert_eq!(check(&unplugged, release), Ok(()), "the pods defer, not us");
-        let mut pro_3 = ready.clone();
-        pro_3.firmware.model = Some("A3064".into());
-        assert_eq!(check(&pro_3, release), Err(Refusal::Unsupported));
         let same = state(
             EarStatus::InCase,
             ChargingStatus::Charging,
@@ -1009,5 +1011,38 @@ mod tests {
         let mut unknown = ready;
         unknown.firmware.reported = None;
         assert_eq!(check(&unknown, release), Err(Refusal::VersionUnknown));
+    }
+
+    #[test]
+    fn both_pro_3_primaries_take_only_the_earbud_package() {
+        let mut pods = state(
+            EarStatus::InCase,
+            ChargingStatus::Charging,
+            "81.2675000075000000.6589",
+        );
+        let release = |model: &str, sha256| Release {
+            version: "9.1.47".parse().unwrap(),
+            build: "9B47".into(),
+            package: Some(crate::firmware::Asset {
+                model: model.into(),
+                url: String::new(),
+                sha256,
+            }),
+            id: Some(crate::firmware::BuildId::new("3431046004000000", "29")),
+        };
+        let buds = release("A3064", Some([1; 32]));
+        for model in ["A3048", "A3056", "A3065"] {
+            pods.firmware.model = Some(model.into());
+            assert_eq!(check(&pods, &buds), Err(Refusal::Unsupported));
+        }
+        for primary in ["A3063", "A3064"] {
+            pods.firmware.model = Some(primary.into());
+            assert_eq!(check(&pods, &buds), Ok(()));
+            for other in [release("A3122", Some([2; 32])), release("A3064", None)] {
+                assert_eq!(check(&pods, &other), Err(Refusal::Unsupported));
+            }
+        }
+        pods.firmware.reported = Some("91.3431046004000000.29".into());
+        assert_eq!(check(&pods, &buds), Err(Refusal::NotNewer));
     }
 }

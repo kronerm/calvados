@@ -3,6 +3,7 @@
 //! update, fetched once and cached.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 use firmware_fetch::Client;
@@ -50,11 +51,11 @@ impl Catalog {
 
     /// `release`'s package, from the cache or downloaded, checked; reported
     /// as [`Input::Package`] (`None` when it couldn't be had).
-    pub fn fetch_package(&self, release: Release, inputs: &mpsc::UnboundedSender<Input>) {
+    pub fn fetch_package(&self, release: Arc<Release>, inputs: &mpsc::UnboundedSender<Input>) {
         let (client, inputs) = (self.client.clone(), inputs.clone());
         tokio::task::spawn_blocking(move || {
             let package = client.fetch(&release, cache_dir().as_deref());
-            let _ = inputs.send(Input::Package(package));
+            let _ = inputs.send(Input::Package(release, package));
         });
     }
 }

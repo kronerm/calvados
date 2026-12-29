@@ -126,8 +126,9 @@ impl Status {
                 .collect(),
             firmware: display::firmware(&state.firmware).unwrap_or_default(),
             latest_firmware: latest.map(Release::to_string).unwrap_or_default(),
-            firmware_update: update::supported(&state.firmware)
-                && latest.is_some_and(|latest| latest.is_newer_than(&state.firmware)),
+            firmware_update: latest.is_some_and(|latest| {
+                update::supported(&state.firmware, latest) && latest.is_newer_than(&state.firmware)
+            }),
             peer_update: state
                 .peer_update
                 .map_or_else(WirePeerUpdate::default, |peer| {

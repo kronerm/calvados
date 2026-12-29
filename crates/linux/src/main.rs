@@ -85,7 +85,7 @@ enum Input {
     Pod(PodSetting, u8),
     Rename(String),
     /// The release's package for the update, `None` when it couldn't be had.
-    Package(Option<Package>),
+    Package(Arc<Release>, Option<Package>),
 }
 
 impl Daemon {
@@ -327,14 +327,12 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                         .as_deref()
                         .and_then(|model| catalog.latest(model))
                         .cloned();
-                    let prepared = engine.prepare_update(release.clone(), goal);
-                    let (answer, effects) = match (prepared, release) {
-                        (Ok(effects), Some(release)) => {
+                    let (answer, effects) = match engine.prepare_update(release, goal) {
+                        Ok((release, effects)) => {
                             catalog.fetch_package(release, &daemon.inputs);
                             (Ok(()), effects)
                         }
-                        (Ok(effects), None) => (Ok(()), effects),
-                        (Err(refusal), _) => {
+                        Err(refusal) => {
                             tracing::info!(%refusal, "firmware update refused");
                             (Err(refusal.to_string()), Vec::new())
                         }
@@ -346,7 +344,7 @@ async fn run(daemon: &Daemon, mut engine: Engine, inputs: &mut mpsc::UnboundedRe
                 Input::CancelUpdate => engine.cancel_update(),
                 Input::Pod(setting, raw) => engine.set_pod(setting, raw),
                 Input::Rename(name) => engine.rename(&name),
-                Input::Package(package) => engine.package(package, Instant::now()),
+                Input::Package(request, package) => engine.package(&request, package, Instant::now()),
             },
             Ok(()) = recording.changed() => {
                 let recording = *recording.borrow_and_update();
