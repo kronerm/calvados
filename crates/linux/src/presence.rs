@@ -6,10 +6,11 @@
 //! connects the pods whose stored IRK resolves the address, if they're out
 //! (`Engine::nearby`). A fresh link starts with the card profile `off`.
 
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use bluer::monitor::{Monitor, MonitorEvent, Pattern, data_type};
-use bluer::{Address, Device, DeviceEvent, DeviceProperty};
+use bluer::{AdapterEvent, Address, Device, DeviceEvent, DeviceProperty};
 use futures_util::StreamExt as _;
 use protocol::MacAddress;
 use protocol::aacp::KeyType;
@@ -92,6 +93,7 @@ async fn watch(daemon: &Daemon) -> bluer::Result<()> {
     let [company_lo, company_hi] = APPLE_COMPANY_ID.to_le_bytes();
     // Dropping the manager unregisters its monitors from BlueZ: keep it.
     let manager = daemon.adapter.monitor().await?;
+    let mut devices = daemon.adapter.events().await?;
     let mut monitor = manager
         .register(Monitor {
             patterns: Some(vec![Pattern::new(
@@ -103,16 +105,41 @@ async fn watch(daemon: &Daemon) -> bluer::Result<()> {
         })
         .await?;
     tracing::info!("watching for the AirPods' BLE advertisement");
-    while let Some(event) = monitor.next().await {
-        if let MonitorEvent::DeviceFound(found) = event {
-            tracing::debug!(address = %found.device, "Apple device advertising nearby");
-            match daemon.adapter.device(found.device) {
-                Ok(device) => {
-                    tokio::spawn(follow(device, daemon.inputs.clone()));
+    let mut followers = HashMap::<Address, tokio::task::JoinHandle<()>>::new();
+    loop {
+        // BlueZ can recreate Device1 without another DeviceFound. Removal
+        // ends bluer's property stream, so follow the replacement too.
+        let address = tokio::select! {
+            event = devices.next() => match event {
+                Some(AdapterEvent::DeviceAdded(addr)) if followers.contains_key(&addr) => addr,
+                Some(_) => continue,
+                None => break,
+            },
+            event = monitor.next() => match event {
+                Some(MonitorEvent::DeviceFound(found)) => found.device,
+                Some(MonitorEvent::DeviceLost(lost)) => {
+                    if let Some(task) = followers.remove(&lost.device) {
+                        task.abort();
+                    }
+                    continue;
                 }
-                Err(e) => tracing::debug!(address = %found.device, "{e}"),
-            }
+                Some(_) => continue,
+                None => break,
+            },
+        };
+        tracing::debug!(%address, "Apple device advertising nearby");
+        if let Some(task) = followers.remove(&address) {
+            task.abort();
         }
+        match daemon.adapter.device(address) {
+            Ok(device) => {
+                followers.insert(address, tokio::spawn(follow(device, daemon.inputs.clone())));
+            }
+            Err(e) => tracing::debug!(%address, "{e}"),
+        }
+    }
+    for task in followers.into_values() {
+        task.abort();
     }
     Ok(())
 }
@@ -121,7 +148,7 @@ async fn watch(daemon: &Daemon) -> bluer::Result<()> {
 /// forgets the device (its address rotates).
 async fn follow(device: Device, inputs: mpsc::UnboundedSender<Input>) {
     let address = device.address();
-    let report = |data: Option<std::collections::HashMap<u16, Vec<u8>>>| {
+    let report = |data: Option<HashMap<u16, Vec<u8>>>| {
         let data = data
             .and_then(|mut data| data.remove(&APPLE_COMPANY_ID))
             .unwrap_or_default();
