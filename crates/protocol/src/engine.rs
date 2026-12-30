@@ -756,7 +756,7 @@ impl Engine {
     }
 
     /// Conversation Awareness' level (0x4B): 1-2 the user started speaking,
-    /// 6, 8, 9 back to normal (LibrePods). Ducks only media playing here.
+    /// 4, 6, 8, 9 back to normal (LibrePods). Ducks only media playing here.
     fn conversation(&mut self, level: u8) -> Vec<Effect> {
         if !self.state.pods.is_on(PodSetting::ConversationAwareness) {
             return Vec::new();
@@ -773,7 +773,7 @@ impl Engine {
                 }
                 _ => Vec::new(),
             },
-            6 | 8 | 9 => self.unduck().into_iter().collect(),
+            4 | 6 | 8 | 9 => self.unduck().into_iter().collect(),
             _ => Vec::new(),
         }
     }
@@ -2462,6 +2462,10 @@ mod tests {
         e.handle(ca(1), now());
         assert_eq!(e.handle(speaking(1), now()), vec![Effect::Duck]);
         assert!(e.handle(speaking(2), now()).is_empty(), "once");
+        assert!(e.handle(speaking(3), now()).is_empty());
+        assert!(e.handle(speaking(11), now()).is_empty());
+        assert_eq!(e.handle(speaking(4), now()), vec![Effect::Unduck]);
+        assert_eq!(e.handle(speaking(1), now()), vec![Effect::Duck]);
         assert_eq!(e.handle(speaking(8), now()), vec![Effect::Unduck]);
         assert!(e.handle(speaking(9), now()).is_empty());
         // Ducked, then the audio goes elsewhere: restored with the release.
