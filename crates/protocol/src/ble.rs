@@ -22,6 +22,7 @@ pub const PROXIMITY_PAIRING: u8 = 0x07;
 #[repr(usize)]
 enum Field {
     Status = 5,
+    Charging = 7,
     Lid = 8,
     /// Plaintext: bits 2-3 the hosts connected, bits 0-1 the audio's kind
     /// [rkof 0xdd81c-0xdd832].
@@ -54,7 +55,7 @@ bitflags::bitflags! {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Proximity {
     lid_open: bool,
-    /// The advertising bud is in the case.
+    /// The advertising bud is in the case or both buds report charging.
     in_case: bool,
     /// Inferred: the hosts connected, capped at 3 (`None`: a short
     /// advertisement).
@@ -69,9 +70,14 @@ impl Proximity {
         }
         let status = Status::from_bits_retain(Field::Status.read(data)?);
         let lid = Lid::from_bits_retain(Field::Lid.read(data)?);
+        let charging = Field::Charging.read(data)?;
         Some(Self {
             lid_open: !lid.contains(Lid::CLOSED),
-            in_case: status.contains(Status::IN_CASE),
+            in_case: status.contains(Status::IN_CASE)
+                // On Pro 3 the two buds can disagree on IN_CASE while both charge.
+                || (data.get(2..5) == Some(&[0x01, 0x27, 0x20])
+                    && charging != 0xff
+                    && charging & 0x30 == 0x30),
             hosts: Field::Activity.read(data).map(|byte| byte >> 2 & 0b11),
         })
     }
@@ -194,6 +200,20 @@ mod tests {
             None,
             "too short"
         );
+    }
+
+    #[test]
+    fn pro_3_charging_in_a_closed_case() {
+        let out = |model, status, charge, lid| {
+            let data = [0x07, 25, 1, model, 0x20, status, 0, charge, lid];
+            Proximity::parse(&data).unwrap().out()
+        };
+        assert!(!out(0x27, 0x15, 0xb6, 8));
+        assert!(!out(0x27, 0x75, 0xb6, 8));
+        assert!(out(0x27, 0x15, 0xb6, 0));
+        assert!(out(0x27, 0x04, 0x96, 8));
+        assert!(out(0x27, 0x15, 0xff, 8));
+        assert!(out(0x24, 0x15, 0xb6, 8));
     }
 
     #[test]
