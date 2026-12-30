@@ -162,6 +162,7 @@ For scripts and other bars; the same is on D-Bus as `dev.kroner.Calvados`.
 calvados watch                                 # the state as JSON, a line per change
 calvados take                                  # the audio to this computer (the panel's "Take over")
 calvados set auto-switch|auto-connect on|off|toggle
+calvados set buffer 30|60|150                 # experimental, milliseconds (AirPods Pro 3)
 calvados set noise anc|transparency|adaptive|next
 calvados set cycle anc,transparency,adaptive   # press and hold's modes
 calvados set pod <setting> <value>|toggle      # e.g. conversation-awareness on

@@ -17,6 +17,7 @@ pub enum ControlId {
     /// 01=this host owns the audio link
     OwnsConnection = 0x06,
     EarDetectionConfig = 0x0A,
+    JitterBuffer = 0x0B,
     /// See [`NoiseControlMode`].
     ListeningMode = 0x0D,
     VoiceTrigger = 0x12,
