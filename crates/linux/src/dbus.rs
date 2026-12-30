@@ -354,6 +354,20 @@ impl CalvadosService {
             .map_err(zbus::fdo::Error::Failed)
     }
 
+    /// Request once, without changing the codec or saving a preference.
+    fn request_playback_buffer(&self, ms: u8) -> zbus::fdo::Result<()> {
+        if !matches!(ms, 30 | 60 | 150) {
+            return Err(zbus::fdo::Error::InvalidArgs(
+                "expected 30, 60 or 150 ms".into(),
+            ));
+        }
+        self.ensure_connected()?;
+        self.0
+            .inputs
+            .send(Input::PlaybackBuffer(ms))
+            .map_err(|_| stopping())
+    }
+
     /// Withdraw the offer; what was transferred is dropped.
     fn cancel_update(&self) -> zbus::fdo::Result<()> {
         tracing::info!("D-Bus: cancel the firmware update");

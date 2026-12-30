@@ -702,6 +702,17 @@ impl Engine {
         self.dial(last.pods, now, dial.redials.saturating_sub(1))
     }
 
+    /// Request a playback buffer in milliseconds. There may be no echo.
+    pub fn request_playback_buffer(&mut self, ms: u8) -> Vec<Effect> {
+        if !self.is_connected() || !matches!(ms, 30 | 60 | 150) {
+            return Vec::new();
+        }
+        vec![Effect::Send(protocol::control(
+            ControlId::JitterBuffer,
+            [ms, 0, 0, 0],
+        ))]
+    }
+
     /// Set the noise control mode; the pods echo it back.
     pub fn set_noise_mode(&mut self, mode: NoiseControlMode) -> Vec<Effect> {
         if !self.is_connected() {
@@ -2798,6 +2809,23 @@ mod tests {
         e.handle(ears(InEar, InEar), now());
         e.disconnected(now());
         assert_eq!(e.next_wake(), None);
+    }
+
+    #[test]
+    fn playback_buffer_requests_are_explicit_and_bounded() {
+        let mut e = engine();
+        for ms in 0..=255 {
+            let effects = e.request_playback_buffer(ms);
+            if matches!(ms, 30 | 60 | 150) {
+                assert!(
+                    matches!(effects.as_slice(), [Effect::Send(p)] if p == &[4, 0, 4, 0, 9, 0, 11, ms, 0, 0, 0])
+                );
+            } else {
+                assert!(effects.is_empty());
+            }
+        }
+        e.disconnected(now());
+        assert!(e.request_playback_buffer(30).is_empty());
     }
 
     #[test]

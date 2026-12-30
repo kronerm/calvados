@@ -18,6 +18,7 @@ usage: calvados                      run the daemon
        calvados watch                print the state as JSON, one line per change
        calvados take                 take the AirPods' audio to this computer
        calvados set auto-switch|auto-connect on|off|toggle
+       calvados set buffer 30|60|150   experimental playback buffer in ms (150 restores normal)
        calvados set noise anc|transparency|adaptive|next
        calvados set cycle anc,transparency,adaptive   press and hold's modes (two at least)
        calvados set cycle toggle anc|transparency|adaptive
@@ -43,6 +44,7 @@ usage: calvados                      run the daemon
     default_path = "/dev/kroner/Calvados"
 )]
 trait Calvados {
+    fn request_playback_buffer(&self, ms: u8) -> zbus::Result<()>;
     #[zbus(property)]
     fn connected(&self) -> zbus::Result<bool>;
     #[zbus(property)]
@@ -105,6 +107,7 @@ pub async fn run(args: &[String]) -> anyhow::Result<()> {
             let enabled = flag(value, proxy.auto_connect()).await?;
             Ok(proxy.set_auto_connect(enabled).await?)
         }
+        ["set", "buffer", ms] => Ok(proxy.request_playback_buffer(ms.parse()?).await?),
         ["set", "noise", "next"] => {
             let current = display::parse_mode(&proxy.noise_mode().await?);
             let next = NoiseControlMode::next(current);
